@@ -1,0 +1,15 @@
+langchain
+langchain-community
+langchain-ollama
+langchain-experimental
+neo4j
+tiktoken
+yfiles_jupyter_graphs
+python-dotenv
+json-repair
+langchain-openai
+langchain_core
+fastapi
+uvicorn
+python-multipart
+openai>=1.0.0

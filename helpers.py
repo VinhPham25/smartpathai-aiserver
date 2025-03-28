@@ -1,0 +1,138 @@
+from langchain_core.runnables import  RunnablePassthrough
+from langchain_core.prompts import ChatPromptTemplate
+from pydantic import BaseModel, Field
+from langchain_core.output_parsers import StrOutputParser
+from langchain_community.graphs import Neo4jGraph
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_community.chat_models import ChatOllama
+from langchain_experimental.graph_transformers import LLMGraphTransformer
+from neo4j import GraphDatabase
+from yfiles_jupyter_graphs import GraphWidget
+from langchain_community.vectorstores import Neo4jVector
+from langchain_community.document_loaders import TextLoader
+from langchain_community.vectorstores.neo4j_vector import remove_lucene_chars
+from langchain_ollama import OllamaEmbeddings
+import os
+from langchain_experimental.llms.ollama_functions import OllamaFunctions
+from neo4j import  Driver
+from dotenv import load_dotenv
+from pdfparser import PDFParser
+import os
+import openai
+load_dotenv(".env")
+import pdfplumber
+import pandas as pd
+from PIL import Image
+import pytesseract
+import io
+import numpy as np
+from typing import Dict, List, Union, Tuple
+import logging
+from langchain.docstore.document import Document
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+
+from Neo4jHandler import Neo4jHandler
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+def update_schema(cypher_query, global_schema):
+    """ Extracts node labels and relationship types from a Cypher query to update the schema. """
+    # Extract node labels
+    node_labels = {label.strip(":()") for label in cypher_query.split() if label.startswith(":")}
+    global_schema["nodes"].update(node_labels)
+
+    # Extract relationships
+    rel_types = {rel.strip("[]") for rel in cypher_query.split() if rel.startswith("[") and ":" in rel}
+    global_schema["relationships"].update(rel_types)
+
+def get_schema_summary(global_schema):
+    """ Generates a summary of the discovered schema to provide to GPT. """
+    nodes = ", ".join(global_schema["nodes"]) if global_schema["nodes"] else "None"
+    relationships = ", ".join(global_schema["relationships"]) if global_schema["relationships"] else "None"
+
+    return f"""
+    Current known schema:
+    - Nodes: {nodes}
+    - Relationships: {relationships}
+    """
+
+def chat_generate_cypher(text, global_schema):
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+        
+    openai.api_key = api_key
+    schema_summary = get_schema_summary(global_schema)
+
+    prompt = f"""
+    You are a helpful assistant. Generate a valid Cypher query for a Neo4j database
+    from the following academic textbook text. Extract key entities and
+    relationships to create nodes and relationships. Output only the raw Cypher query.
+    Make sure to have the metadata in each node based on the given text as flat text properties.
+
+    Previous generated cypher queries:
+    {schema_summary}
+
+    Note: Do not include any explanations or apologies in your responses. Also do
+    not duplicate any existing nodes.
+
+    Text: {text}
+    """
+
+    try:
+        response = openai.chat.completions.create(
+            model="gpt-4",
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=1000,
+            temperature=0.0
+        )
+
+        cypher_query = response.choices[0].message.content.strip()
+        update_schema(cypher_query, global_schema)
+        return cypher_query
+
+    except Exception as e:
+        logger.error(f"Error generating Cypher query: {str(e)}")
+        raise  # Re-raise the exception to handle it in the API
+
+def remove_code_block_markers(text, language='cypher'):
+    lines = text.strip().split('\n')
+    if lines and lines[0].startswith(f'```{language}'):
+        lines = lines[1:]
+    else:
+        logging.warning("The input does not start with the expected code block marker.")
+    if lines and lines[-1].strip() == '```':
+        lines = lines[:-1]
+    else:
+        logging.warning("The input does not end with the expected code block marker.")
+    cleaned_text = '\n'.join(lines)
+    return cleaned_text
+
+def showGraph():
+    driver = GraphDatabase.driver(
+        uri=os.environ["NEO4J_URI"],
+        auth=(os.environ["NEO4J_USERNAME"],
+        os.environ["NEO4J_PASSWORD"]))
+    session = driver.session()
+    result = session.run("MATCH (n)-[r]->(m) RETURN n, r, m")
+    
+    # Convert to serializable format
+    nodes = set()
+    relationships = []
+    
+    for record in result:
+        start_node = dict(record['n'])
+        end_node = dict(record['m'])
+        relationship = {
+            'type': record['r'].type,
+            'start_node': start_node,
+            'end_node': end_node
+        }
+        
+        nodes.add(str(start_node))
+        nodes.add(str(end_node))
+        relationships.append(relationship)
+    
+    return {
+        'nodes': list(nodes),
+        'relationships': relationships
+    }
