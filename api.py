@@ -1,11 +1,13 @@
 from fastapi import FastAPI, UploadFile, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 import shutil
 import os
+
+from neo4j import GraphDatabase
 from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
-from helpers import chat_generate_cypher, remove_code_block_markers, showGraph
+from helpers import chat_generate_cypher, generate_questions, generate_questions_with_answers, remove_code_block_markers, showGraph
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
@@ -109,3 +111,52 @@ async def view_graph():
     except Exception as e:
         logger.error(f"Error viewing graph: {e}")
         raise HTTPException(status_code=500, detail=str(e)) 
+
+@app.get("/generate-questions")
+async def get_questions():
+    try:
+        # Initialize Neo4j connection
+        uri = os.getenv("NEO4J_URI")
+        username = os.getenv("NEO4J_USERNAME")
+        password = os.getenv("NEO4J_PASSWORD")
+        if not all([uri, username, password]):
+            raise HTTPException(status_code=500, detail="Missing Neo4j credentials in environment variables")
+        driver = GraphDatabase.driver(uri, auth=(username, password))
+        # Generate questions
+        questions = generate_questions()
+        # Close the driver
+        driver.close()
+        return JSONResponse({
+            "status": "success",
+            "questions": questions
+        })
+    except Exception as e:
+        logger.error(f"Error generating questions: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/generate-questions-with-answers")
+async def get_questions_with_answers():
+    try:
+        # Initialize Neo4j connection
+        uri = os.getenv("NEO4J_URI")
+        username = os.getenv("NEO4J_USERNAME")
+        password = os.getenv("NEO4J_PASSWORD")
+        if not all([uri, username, password]):
+            raise HTTPException(status_code=500, detail="Missing Neo4j credentials in environment variables")
+        driver = GraphDatabase.driver(uri, auth=(username, password))
+        # Generate questions with answers
+        qa_pairs = generate_questions_with_answers()
+        # Format the response
+        formatted_qa = [{"question": q, "answer": a} for q, a in qa_pairs]
+        # Close the driver
+        driver.close()
+        return JSONResponse({
+            "status": "success",
+            "qa_pairs": formatted_qa
+        })
+    except Exception as e:
+        logger.error(f"Error generating questions with answers: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+@app.get("/")
+async def root():
+    return RedirectResponse(url="/docs")

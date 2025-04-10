@@ -1,3 +1,4 @@
+import random
 from langchain_core.runnables import  RunnablePassthrough
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
@@ -172,3 +173,129 @@ def showGraph():
     finally:
         session.close()
         driver.close()
+
+
+driver = GraphDatabase.driver(
+    os.environ["NEO4J_URI"],
+    auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"])
+)
+
+# Define known relationship types and corresponding question templates
+RELATION_QUESTIONS = {
+    "HAS_DEFINITION": lambda t, d: f"What is {t}?",
+    "HAS_EXAMPLE": lambda t, e: f"Can you give an example of {t}?",
+    "HAS_SUBTOPIC": lambda t, st: f"What are the subtopics of {t}? (e.g., {st})"
+}
+
+# Generate a random question based on a specific relationship type
+def get_random_question(session, existing_questions):
+    rel_types = list(RELATION_QUESTIONS.keys())
+    random.shuffle(rel_types)
+
+    for rel in rel_types:
+        if rel == "HAS_DEFINITION":
+            query = """
+            MATCH (t:Topic)-[:HAS_DEFINITION]->(d:Definition)
+            WITH t.name AS topic, d.text AS definition, rand() AS r
+            ORDER BY r LIMIT 1
+            RETURN topic, definition
+            """
+        elif rel == "HAS_EXAMPLE":
+            query = """
+            MATCH (t:Topic)-[:HAS_EXAMPLE]->(e:Example)
+            WITH t.name AS topic, e.text AS example, rand() AS r
+            ORDER BY r LIMIT 1
+            RETURN topic, example
+            """
+        elif rel == "HAS_SUBTOPIC":
+            query = """
+            MATCH (t:Topic)-[:HAS_SUBTOPIC]->(st:Subtopic)
+            WITH t.name AS topic, st.name AS subtopic, rand() AS r
+            ORDER BY r LIMIT 1
+            RETURN topic, subtopic
+            """
+        else:
+            continue
+
+        result = session.run(query).values()
+        if result:
+            topic, detail = result[0]
+            question = RELATION_QUESTIONS[rel](topic, detail)
+            if question not in existing_questions:
+                return question
+
+    return None
+
+# Generate 5 unique natural language questions from the graph
+def generate_questions():
+    with driver.session() as session:
+        unique_questions = set()
+        while len(unique_questions) < 5:
+            question = get_random_question(session, unique_questions)
+            if question:
+                unique_questions.add(question)
+            else:
+                break  # Stop if nothing new is found
+
+        return list(unique_questions)
+
+# Run and print the generated questions
+questions = generate_questions()
+if questions:
+    for q in questions:
+        print(q)
+
+
+def get_random_question_with_answer(session, existing_questions):
+    rel_types = list(RELATION_QUESTIONS.keys())
+    random.shuffle(rel_types)
+
+    for rel in rel_types:
+        if rel == "HAS_DEFINITION":
+            query = """
+            MATCH (t:Topic)-[:HAS_DEFINITION]->(d:Definition)
+            WITH t.name AS topic, d.text AS definition, rand() AS r
+            ORDER BY r LIMIT 1
+            RETURN topic, definition
+            """
+        elif rel == "HAS_EXAMPLE":
+            query = """
+            MATCH (t:Topic)-[:HAS_EXAMPLE]->(e:Example)
+            WITH t.name AS topic, e.text AS example, rand() AS r
+            ORDER BY r LIMIT 1
+            RETURN topic, example
+            """
+        elif rel == "HAS_SUBTOPIC":
+            query = """
+            MATCH (t:Topic)-[:HAS_SUBTOPIC]->(st:Subtopic)
+            WITH t.name AS topic, st.name AS subtopic, rand() AS r
+            ORDER BY r LIMIT 1
+            RETURN topic, subtopic
+            """
+        else:
+            continue
+
+        result = session.run(query).values()
+        if result:
+            topic, detail = result[0]
+            question = RELATION_QUESTIONS[rel](topic, detail)
+            if question not in existing_questions:
+                return (question, detail)  # include answer
+
+    return None
+
+def generate_questions_with_answers():
+    with driver.session() as session:
+        qa_pairs = set()
+        while len(qa_pairs) < 5:
+            pair = get_random_question_with_answer(session, {q for q, _ in qa_pairs})
+            if pair:
+                qa_pairs.add(pair)
+            else:
+                break
+        return list(qa_pairs)
+
+qa_list = generate_questions_with_answers()
+if qa_list:
+    for i, (q, a) in enumerate(qa_list, 1):
+        print(f"{i}. Q: {q}\n   A: {a}\n")
