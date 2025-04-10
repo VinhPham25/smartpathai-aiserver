@@ -125,26 +125,50 @@ def showGraph():
         auth=(os.environ["NEO4J_USERNAME"],
         os.environ["NEO4J_PASSWORD"]))
     session = driver.session()
-    result = session.run("MATCH (n)-[r]->(m) RETURN n, r, m")
     
-    # Convert to serializable format
-    nodes = set()
-    relationships = []
-    
-    for record in result:
-        start_node = dict(record['n'])
-        end_node = dict(record['m'])
-        relationship = {
-            'type': record['r'].type,
-            'start_node': start_node,
-            'end_node': end_node
+    try:
+        # First, get all nodes with their properties
+        nodes_result = session.run("MATCH (n) RETURN n, ID(n) as id")
+        nodes = []
+        node_id_map = {}  # To keep track of node IDs for relationships
+        
+        for record in nodes_result:
+            node = record['n']
+            node_id = record['id']
+            node_data = {
+                'id': str(node_id),  # Convert ID to string for JSON compatibility
+                'labels': list(node.labels),  # Get node labels (Topic, Definition, etc.)
+                'properties': dict(node),  # All node properties
+            }
+            nodes.append(node_data)
+            node_id_map[node_id] = len(nodes) - 1  # Store index for relationship mapping
+        
+        # Then get all relationships
+        rel_result = session.run("""
+            MATCH (source)-[r]->(target)
+            RETURN ID(source) as source_id, ID(target) as target_id, 
+                   type(r) as type, properties(r) as properties
+        """)
+        
+        relationships = []
+        for record in rel_result:
+            rel_data = {
+                'source': str(record['source_id']),
+                'target': str(record['target_id']),
+                'type': record['type'],
+                'properties': record['properties']
+            }
+            relationships.append(rel_data)
+        
+        return {
+            'nodes': nodes,
+            'relationships': relationships
         }
         
-        nodes.add(str(start_node))
-        nodes.add(str(end_node))
-        relationships.append(relationship)
+    except Exception as e:
+        logger.error(f"Error fetching graph data: {str(e)}")
+        raise
     
-    return {
-        'nodes': list(nodes),
-        'relationships': relationships
-    }
+    finally:
+        session.close()
+        driver.close()
