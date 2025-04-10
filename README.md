@@ -25,7 +25,6 @@ This application takes academic PDFs as input, processes them using natural lang
 1. Clone the repository:
    ```
    git clone <repository-url>
-   cd aiserver
    ```
 
 2. Install the required Python packages:

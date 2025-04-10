@@ -65,9 +65,21 @@ def chat_generate_cypher(text, global_schema):
 
     prompt = f"""
     You are a helpful assistant. Generate a valid Cypher query for a Neo4j database
-    from the following academic textbook text. Extract key entities and
-    relationships to create nodes and relationships. Output only the raw Cypher query.
-    Make sure to have the metadata in each node based on the given text as flat text properties.
+    from the following academic textbook text. Extract key topics from the academic
+    textbook text and structure them as follows:
+      - A Topic node for primary subjects that appear as independent concepts.
+      - A Definition node containing key explanations, directly linked to the relevant topic.
+      - An Example node illustrating the concept.
+      - When applicable, Subtopic nodes only if the concept is explicitly a subset (ex. method) of a main topic
+
+    Connect them using the below when applicable:
+      - HAS_DEFINITION should link the main topic or subtopics to their definitions.
+      - HAS_SUBTOPIC should link the main topic to any relevant subtopics.
+      - HAS_EXAMPLE should link main topic or subtopics to their relevant examples.
+
+    Output only the raw Cypher query and make sure to have the metadata in each node
+    based on the given text as flat text properties. Do not create duplicate nodes—if a concept already exists as a Topic,
+    do not create it again as a Subtopic.
 
     Previous generated cypher queries:
     {schema_summary}
@@ -80,7 +92,7 @@ def chat_generate_cypher(text, global_schema):
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4",
+            model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
             max_tokens=1000,
             temperature=0.0
