@@ -141,22 +141,38 @@ async def get_questions_with_answers():
         uri = os.getenv("NEO4J_URI")
         username = os.getenv("NEO4J_USERNAME")
         password = os.getenv("NEO4J_PASSWORD")
+        
         if not all([uri, username, password]):
             raise HTTPException(status_code=500, detail="Missing Neo4j credentials in environment variables")
-        driver = GraphDatabase.driver(uri, auth=(username, password))
+        
+        # Initialize Neo4jHandler
+        neo4j_handler = Neo4jHandler(uri, username, password)
+
         # Generate questions with answers
+        logger.info("Generating questions with answers...")
         qa_pairs = generate_questions_with_answers()
+        logger.info(f"Questions with answers generated: {qa_pairs}")
+
         # Format the response
         formatted_qa = [{"question": q, "answer": a} for q, a in qa_pairs]
-        # Close the driver
-        driver.close()
+
+        # Clear the graph after generating questions
+        logger.info("Clearing the Neo4j graph...")
+        neo4j_handler.clear_graph()
+
+        # Close Neo4j connection
+        neo4j_handler.close()
+
         return JSONResponse({
             "status": "success",
             "qa_pairs": formatted_qa
         })
+
     except Exception as e:
         logger.error(f"Error generating questions with answers: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    
+
 @app.get("/")
 async def root():
     return RedirectResponse(url="/docs")
