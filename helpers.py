@@ -73,6 +73,11 @@ def chat_generate_cypher(text, global_schema, graph_id):
       - An Example node illustrating the concept.
       - When applicable, Subtopic nodes only if the concept is explicitly a subset (ex. method) of a main topic
 
+    Use these standardized property names for each node type:
+      - For Topic and Subtopic nodes: use 'name' property for the concept name
+      - For Definition nodes: use 'text' property for the explanation text
+      - For Example nodes: use 'text' property for the example text
+
     Connect them using the below when applicable:
       - HAS_DEFINITION should link the main topic or subtopics to their definitions.
       - HAS_SUBTOPIC should link the main topic to any relevant subtopics.
@@ -98,8 +103,6 @@ def chat_generate_cypher(text, global_schema, graph_id):
         response = openai.chat.completions.create(
             model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=1000,
-            temperature=0.0
         )
 
         cypher_query = response.choices[0].message.content.strip()
