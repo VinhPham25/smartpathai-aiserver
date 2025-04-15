@@ -10,10 +10,3 @@ class Neo4jHandler:
         with self.driver.session() as session:
             result = session.run(cypher_query)
             return result
-    
-    def clear_graph(self):
-        """
-        Deletes all nodes and relationships in the Neo4j database.
-        """
-        with self.driver.session() as session:
-            session.run("MATCH (n) DETACH DELETE n")

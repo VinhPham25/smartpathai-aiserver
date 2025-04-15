@@ -56,7 +56,7 @@ def get_schema_summary(global_schema):
     - Relationships: {relationships}
     """
 
-def chat_generate_cypher(text, global_schema):
+def chat_generate_cypher(text, global_schema, graph_id):
     api_key = os.getenv('OPENAI_API_KEY')
     if not api_key:
         raise ValueError("OpenAI API key not found in environment variables")
@@ -77,6 +77,9 @@ def chat_generate_cypher(text, global_schema):
       - HAS_DEFINITION should link the main topic or subtopics to their definitions.
       - HAS_SUBTOPIC should link the main topic to any relevant subtopics.
       - HAS_EXAMPLE should link main topic or subtopics to their relevant examples.
+    
+    IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.
+    This is critical for separating different graphs in the database.
 
     Output only the raw Cypher query and make sure to have the metadata in each node
     based on the given text as flat text properties. Do not create duplicate nodes—if a concept already exists as a Topic,
@@ -120,7 +123,7 @@ def remove_code_block_markers(text, language='cypher'):
     cleaned_text = '\n'.join(lines)
     return cleaned_text
 
-def showGraph():
+def showGraph(graph_id):
     driver = GraphDatabase.driver(
         uri=os.environ["NEO4J_URI"],
         auth=(os.environ["NEO4J_USERNAME"],
@@ -128,8 +131,13 @@ def showGraph():
     session = driver.session()
     
     try:
-        # First, get all nodes with their properties
-        nodes_result = session.run("MATCH (n) RETURN n, ID(n) as id")
+        # First, get all nodes with their properties for the specific graph_id
+        nodes_result = session.run("""
+            MATCH (n) 
+            WHERE n.graphId = $graph_id 
+            RETURN n, ID(n) as id
+        """, {"graph_id": graph_id})
+        
         nodes = []
         node_id_map = {}  # To keep track of node IDs for relationships
         
@@ -144,12 +152,13 @@ def showGraph():
             nodes.append(node_data)
             node_id_map[node_id] = len(nodes) - 1  # Store index for relationship mapping
         
-        # Then get all relationships
+        # Then get all relationships for the specific graph_id
         rel_result = session.run("""
             MATCH (source)-[r]->(target)
+            WHERE source.graphId = $graph_id AND target.graphId = $graph_id
             RETURN ID(source) as source_id, ID(target) as target_id, 
                    type(r) as type, properties(r) as properties
-        """)
+        """, {"graph_id": graph_id})
         
         relationships = []
         for record in rel_result:
@@ -188,7 +197,7 @@ RELATION_QUESTIONS = {
 }
 
 # Generate a random question based on a specific relationship type
-def get_random_question(session, existing_questions):
+def get_random_question(session, existing_questions, graph_id):
     rel_types = list(RELATION_QUESTIONS.keys())
     random.shuffle(rel_types)
 
@@ -196,6 +205,7 @@ def get_random_question(session, existing_questions):
         if rel == "HAS_DEFINITION":
             query = """
             MATCH (t:Topic)-[:HAS_DEFINITION]->(d:Definition)
+            WHERE t.graphId = $graph_id AND d.graphId = $graph_id
             WITH t.name AS topic, d.text AS definition, rand() AS r
             ORDER BY r LIMIT 1
             RETURN topic, definition
@@ -203,6 +213,7 @@ def get_random_question(session, existing_questions):
         elif rel == "HAS_EXAMPLE":
             query = """
             MATCH (t:Topic)-[:HAS_EXAMPLE]->(e:Example)
+            WHERE t.graphId = $graph_id AND e.graphId = $graph_id
             WITH t.name AS topic, e.text AS example, rand() AS r
             ORDER BY r LIMIT 1
             RETURN topic, example
@@ -210,6 +221,7 @@ def get_random_question(session, existing_questions):
         elif rel == "HAS_SUBTOPIC":
             query = """
             MATCH (t:Topic)-[:HAS_SUBTOPIC]->(st:Subtopic)
+            WHERE t.graphId = $graph_id AND st.graphId = $graph_id
             WITH t.name AS topic, st.name AS subtopic, rand() AS r
             ORDER BY r LIMIT 1
             RETURN topic, subtopic
@@ -217,7 +229,7 @@ def get_random_question(session, existing_questions):
         else:
             continue
 
-        result = session.run(query).values()
+        result = session.run(query, {"graph_id": graph_id}).values()
         if result:
             topic, detail = result[0]
             question = RELATION_QUESTIONS[rel](topic, detail)
@@ -227,11 +239,11 @@ def get_random_question(session, existing_questions):
     return None
 
 # Generate 5 unique natural language questions from the graph
-def generate_questions():
+def generate_questions(graph_id):
     with driver.session() as session:
         unique_questions = set()
         while len(unique_questions) < 5:
-            question = get_random_question(session, unique_questions)
+            question = get_random_question(session, unique_questions, graph_id)
             if question:
                 unique_questions.add(question)
             else:
@@ -240,13 +252,9 @@ def generate_questions():
         return list(unique_questions)
 
 # Run and print the generated questions
-questions = generate_questions()
-if questions:
-    for q in questions:
-        print(q)
+# Removed immediate function call that would fail without graph_id
 
-
-def get_random_question_with_answer(session, existing_questions):
+def get_random_question_with_answer(session, existing_questions, graph_id):
     rel_types = list(RELATION_QUESTIONS.keys())
     random.shuffle(rel_types)
 
@@ -254,6 +262,7 @@ def get_random_question_with_answer(session, existing_questions):
         if rel == "HAS_DEFINITION":
             query = """
             MATCH (t:Topic)-[:HAS_DEFINITION]->(d:Definition)
+            WHERE t.graphId = $graph_id AND d.graphId = $graph_id
             WITH t.name AS topic, d.text AS definition, rand() AS r
             ORDER BY r LIMIT 1
             RETURN topic, definition
@@ -261,6 +270,7 @@ def get_random_question_with_answer(session, existing_questions):
         elif rel == "HAS_EXAMPLE":
             query = """
             MATCH (t:Topic)-[:HAS_EXAMPLE]->(e:Example)
+            WHERE t.graphId = $graph_id AND e.graphId = $graph_id
             WITH t.name AS topic, e.text AS example, rand() AS r
             ORDER BY r LIMIT 1
             RETURN topic, example
@@ -268,6 +278,7 @@ def get_random_question_with_answer(session, existing_questions):
         elif rel == "HAS_SUBTOPIC":
             query = """
             MATCH (t:Topic)-[:HAS_SUBTOPIC]->(st:Subtopic)
+            WHERE t.graphId = $graph_id AND st.graphId = $graph_id
             WITH t.name AS topic, st.name AS subtopic, rand() AS r
             ORDER BY r LIMIT 1
             RETURN topic, subtopic
@@ -275,7 +286,7 @@ def get_random_question_with_answer(session, existing_questions):
         else:
             continue
 
-        result = session.run(query).values()
+        result = session.run(query, {"graph_id": graph_id}).values()
         if result:
             topic, detail = result[0]
             question = RELATION_QUESTIONS[rel](topic, detail)
@@ -284,18 +295,15 @@ def get_random_question_with_answer(session, existing_questions):
 
     return None
 
-def generate_questions_with_answers():
+def generate_questions_with_answers(graph_id):
     with driver.session() as session:
         qa_pairs = set()
         while len(qa_pairs) < 5:
-            pair = get_random_question_with_answer(session, {q for q, _ in qa_pairs})
+            pair = get_random_question_with_answer(session, {q for q, _ in qa_pairs}, graph_id)
             if pair:
                 qa_pairs.add(pair)
             else:
                 break
         return list(qa_pairs)
 
-qa_list = generate_questions_with_answers()
-if qa_list:
-    for i, (q, a) in enumerate(qa_list, 1):
-        print(f"{i}. Q: {q}\n   A: {a}\n")
+# Removed immediate function call that would fail without graph_id

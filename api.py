@@ -1,9 +1,9 @@
-from fastapi import FastAPI, UploadFile, HTTPException
+from fastapi import FastAPI, UploadFile, HTTPException, Query
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 import shutil
 import os
-
+import uuid
 from neo4j import GraphDatabase
 from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
@@ -35,12 +35,22 @@ UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 @app.post("/process-pdf")
-async def process_pdf(file: UploadFile):
+async def process_pdf(
+    file: UploadFile,
+    graph_id: str = Query(None, description="Optional graph ID to update. If not provided, a new graph will be created.")
+):
+    file_path = None
     try:
-        # Save uploaded file
-        file_path = os.path.join(UPLOAD_DIR, file.filename)
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        # Initialize Neo4j connection first
+        uri = os.getenv("NEO4J_URI")
+        username = os.getenv("NEO4J_USERNAME")
+        password = os.getenv("NEO4J_PASSWORD")
+
+        if not all([uri, username, password]):
+            raise ValueError("Missing Neo4j credentials in environment variables")
+
+        neo4j_handler = Neo4jHandler(uri, username, password)
+        logger.info("Neo4j connection initialized")
 
         # Initialize global schema
         global_schema = {
@@ -48,72 +58,149 @@ async def process_pdf(file: UploadFile):
             "relationships": set()
         }
 
-        # Initialize Neo4j connection
-        uri = os.getenv("NEO4J_URI")
-        username = os.getenv("NEO4J_USERNAME")
-        password = os.getenv("NEO4J_PASSWORD")
+        # If updating existing graph, verify it exists and get its schema
+        if graph_id:
+            logger.info(f"Using existing graph_id: {graph_id}")
+            try:
+                with neo4j_handler.driver.session() as session:
+                    result = session.run("""
+                        MATCH (n) 
+                        WHERE n.graphId = $graph_id 
+                        RETURN count(n) as node_count
+                    """, {"graph_id": graph_id})
+                    record = result.single()
+                    if not record or record["node_count"] == 0:
+                        raise ValueError(f"Graph with ID {graph_id} not found")
+                    logger.info(f"Found existing graph with {record['node_count']} nodes")
+                    
+                    # Get existing schema
+                    schema_result = session.run("""
+                        MATCH (n)
+                        WHERE n.graphId = $graph_id
+                        WITH DISTINCT labels(n) as nodeLabels
+                        UNWIND nodeLabels as label
+                        WITH COLLECT(DISTINCT label) as allLabels
+                        MATCH (a)-[r]->(b)
+                        WHERE a.graphId = $graph_id AND b.graphId = $graph_id
+                        WITH allLabels, COLLECT(DISTINCT type(r)) as relTypes
+                        RETURN allLabels, relTypes
+                    """, {"graph_id": graph_id})
+                    
+                    schema_record = schema_result.single()
+                    if schema_record:
+                        global_schema["nodes"].update(schema_record["allLabels"])
+                        global_schema["relationships"].update(schema_record["relTypes"])
+                        logger.info(f"Retrieved existing schema: {global_schema}")
+            except Exception as e:
+                logger.error(f"Error checking existing graph: {str(e)}")
+                raise ValueError(f"Error checking existing graph: {str(e)}")
+        else:
+            # Generate a new graph ID
+            graph_id = str(uuid.uuid4())
+            logger.info(f"Generated new graph_id: {graph_id}")
         
-        if not all([uri, username, password]):
-            raise HTTPException(status_code=500, detail="Missing Neo4j credentials in environment variables")
-            
-        neo4j_handler = Neo4jHandler(uri, username, password)
+        # Save uploaded file
+        file_path = os.path.join(UPLOAD_DIR, file.filename)
+        logger.info(f"Saving file to: {file_path}")
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        logger.info("File saved successfully")
 
         # Process PDF
-        parser = PDFParser(file_path)
-        text_content = parser.get_formatted_text()
+        try:
+            parser = PDFParser(file_path)
+            text_content = parser.get_formatted_text()
+            logger.info("PDF parsed successfully")
+        except Exception as e:
+            logger.error(f"Error parsing PDF: {str(e)}")
+            raise ValueError(f"Error parsing PDF: {str(e)}")
 
         # Split text into chunks
         text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=150)
         refined_chunks = text_splitter.split_text(text_content)
+        logger.info(f"Split text into {len(refined_chunks)} chunks")
 
         # Process chunks in batches
         batch_size = 10
         total_chunks = len(refined_chunks)
         processed_chunks = 0
+        failed_chunks = []
 
         for i in range(0, total_chunks, batch_size):
             batch = refined_chunks[i:i + batch_size]
-            
-            for chunk in batch:
-                # Generate and execute Cypher query
-                cypher_query = chat_generate_cypher(chunk, global_schema)
-                if cypher_query:
-                    cypher_query = remove_code_block_markers(cypher_query)
-                    try:
+            logger.info(f"Processing batch {i//batch_size + 1} of {(total_chunks + batch_size - 1)//batch_size}")
+
+            for chunk_idx, chunk in enumerate(batch, start=i):
+                try:
+                    # Generate and execute Cypher query with graph_id
+                    cypher_query = chat_generate_cypher(chunk, global_schema, graph_id)
+                    if cypher_query:
+                        cypher_query = remove_code_block_markers(cypher_query)
                         neo4j_handler.execute_cypher(cypher_query)
                         processed_chunks += 1
-                    except Exception as e:
-                        logger.error(f"Error executing Cypher query: {e}")
+                        logger.info(f"Processed chunk {processed_chunks} successfully")
+                except Exception as e:
+                    error_msg = f"Error processing chunk {chunk_idx}: {str(e)}"
+                    logger.error(error_msg)
+                    logger.error(f"Chunk content: {chunk[:200]}...")
+                    failed_chunks.append({"chunk_idx": chunk_idx, "error": str(e)})
+                    continue
 
         # Clean up
         neo4j_handler.close()
-        os.remove(file_path)  # Remove uploaded file after processing
+        if file_path and os.path.exists(file_path):
+            os.remove(file_path)  # Remove uploaded file after processing
+        logger.info("Cleanup completed")
 
-        return JSONResponse({
+        action_type = "updated" if graph_id else "created"
+        response_data = {
             "status": "success",
-            "message": f"PDF processed successfully. {processed_chunks} chunks processed.",
+            "message": f"PDF processed successfully. Graph {action_type}. {processed_chunks} chunks processed.",
             "total_chunks": total_chunks,
-            "processed_chunks": processed_chunks
-        })
+            "processed_chunks": processed_chunks,
+            "graph_id": graph_id
+        }
+        
+        if failed_chunks:
+            response_data["failed_chunks"] = failed_chunks
+            response_data["status"] = "partial_success"
+            
+        return JSONResponse(response_data)
 
     except Exception as e:
-        logger.error(f"Error processing PDF: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        error_msg = f"Error processing PDF: {str(e)}"
+        logger.error(error_msg)
+        # Try to clean up the file if it exists
+        try:
+            if file_path and os.path.exists(file_path):
+                os.remove(file_path)
+        except Exception as cleanup_error:
+            logger.error(f"Error during cleanup: {str(cleanup_error)}")
+            
+        return JSONResponse(
+            status_code=500,
+            content={
+                "status": "error",
+                "detail": error_msg,
+                "type": type(e).__name__
+            }
+        )
 
 @app.get("/view-graph")
-async def view_graph():
+async def view_graph(graph_id: str = Query(..., description="The unique identifier of the graph to view")):
     try:
-        graph = showGraph()
+        graph = showGraph(graph_id)
         return JSONResponse({
             "status": "success",
-            "graph": graph
+            "graph": graph,
+            "graph_id": graph_id
         })
     except Exception as e:
         logger.error(f"Error viewing graph: {e}")
         raise HTTPException(status_code=500, detail=str(e)) 
 
 @app.get("/generate-questions")
-async def get_questions():
+async def get_questions(graph_id: str = Query(..., description="The unique identifier of the graph to generate questions from")):
     try:
         # Initialize Neo4j connection
         uri = os.getenv("NEO4J_URI")
@@ -123,55 +210,131 @@ async def get_questions():
             raise HTTPException(status_code=500, detail="Missing Neo4j credentials in environment variables")
         driver = GraphDatabase.driver(uri, auth=(username, password))
         # Generate questions
-        questions = generate_questions()
+        questions = generate_questions(graph_id)
         # Close the driver
         driver.close()
         return JSONResponse({
             "status": "success",
-            "questions": questions
+            "questions": questions,
+            "graph_id": graph_id
         })
     except Exception as e:
         logger.error(f"Error generating questions: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/generate-questions-with-answers")
-async def get_questions_with_answers():
+async def get_questions_with_answers(graph_id: str = Query(..., description="The unique identifier of the graph to generate questions and answers from")):
     try:
         # Initialize Neo4j connection
         uri = os.getenv("NEO4J_URI")
         username = os.getenv("NEO4J_USERNAME")
         password = os.getenv("NEO4J_PASSWORD")
-        
+
         if not all([uri, username, password]):
             raise HTTPException(status_code=500, detail="Missing Neo4j credentials in environment variables")
-        
-        # Initialize Neo4jHandler
-        neo4j_handler = Neo4jHandler(uri, username, password)
+        driver = GraphDatabase.driver(uri, auth=(username, password))
 
         # Generate questions with answers
-        logger.info("Generating questions with answers...")
-        qa_pairs = generate_questions_with_answers()
-        logger.info(f"Questions with answers generated: {qa_pairs}")
+        qa_pairs = generate_questions_with_answers(graph_id)
 
         # Format the response
         formatted_qa = [{"question": q, "answer": a} for q, a in qa_pairs]
-
-        # Clear the graph after generating questions
-        logger.info("Clearing the Neo4j graph...")
-        neo4j_handler.clear_graph()
-
-        # Close Neo4j connection
-        neo4j_handler.close()
+        # Close the driver
+        driver.close()
 
         return JSONResponse({
             "status": "success",
-            "qa_pairs": formatted_qa
+            "qa_pairs": formatted_qa,
+            "graph_id": graph_id
         })
 
     except Exception as e:
         logger.error(f"Error generating questions with answers: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-    
+
+@app.get("/list-graphs")
+async def list_graphs():
+    try:
+        # Initialize Neo4j connection
+        uri = os.getenv("NEO4J_URI")
+        username = os.getenv("NEO4J_USERNAME")
+        password = os.getenv("NEO4J_PASSWORD")
+
+        if not all([uri, username, password]):
+            raise HTTPException(status_code=500, detail="Missing Neo4j credentials in environment variables")
+
+        driver = GraphDatabase.driver(uri, auth=(username, password))
+        
+        with driver.session() as session:
+            # Query to get all distinct graph IDs with some metadata
+            result = session.run("""
+                MATCH (n)
+                WHERE n.graphId IS NOT NULL
+                WITH DISTINCT n.graphId AS graph_id, count(n) AS node_count
+                OPTIONAL MATCH (t:Topic)
+                WHERE t.graphId = graph_id
+                WITH graph_id, node_count, count(t) AS topic_count
+                RETURN graph_id, node_count, topic_count, datetime() AS queried_at
+                ORDER BY node_count DESC
+            """)
+            
+            graphs = []
+            for record in result:
+                graphs.append({
+                    "graph_id": record["graph_id"],
+                    "node_count": record["node_count"],
+                    "topic_count": record["topic_count"],
+                    "queried_at": str(record["queried_at"])
+                })
+                
+        driver.close()
+        
+        return JSONResponse({
+            "status": "success",
+            "graphs": graphs,
+            "count": len(graphs)
+        })
+        
+    except Exception as e:
+        logger.error(f"Error listing graphs: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.delete("/delete-graph")
+async def delete_graph(graph_id: str = Query(..., description="The unique identifier of the graph to delete")):
+    try:
+        # Initialize Neo4j connection
+        uri = os.getenv("NEO4J_URI")
+        username = os.getenv("NEO4J_USERNAME")
+        password = os.getenv("NEO4J_PASSWORD")
+
+        if not all([uri, username, password]):
+            raise HTTPException(status_code=500, detail="Missing Neo4j credentials in environment variables")
+
+        driver = GraphDatabase.driver(uri, auth=(username, password))
+        
+        with driver.session() as session:
+            # Delete all nodes and relationships for the specified graph_id
+            result = session.run("""
+                MATCH (n)
+                WHERE n.graphId = $graph_id
+                DETACH DELETE n
+                RETURN count(n) as deleted_count
+            """, {"graph_id": graph_id})
+            
+            record = result.single()
+            deleted_count = record["deleted_count"] if record else 0
+                
+        driver.close()
+        
+        return JSONResponse({
+            "status": "success",
+            "message": f"Graph {graph_id} deleted successfully",
+            "deleted_nodes": deleted_count
+        })
+        
+    except Exception as e:
+        logger.error(f"Error deleting graph: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/")
 async def root():
