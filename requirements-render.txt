@@ -1,0 +1,14 @@
+fastapi==0.104.1
+uvicorn==0.24.0
+python-multipart==0.0.6
+python-dotenv==1.0.0
+openai==1.69.0
+neo4j==5.14.1
+pdfminer.six==20221105
+pdfplumber==0.10.3
+langchain==0.3.21
+langchain-openai==0.3.11
+langchain-text-splitters==0.3.7
+tiktoken==0.9.0
+numpy
+pandas 
