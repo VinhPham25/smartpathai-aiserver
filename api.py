@@ -7,13 +7,14 @@ import uuid
 from neo4j import GraphDatabase
 from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
-from helpers import chat_generate_cypher, generate_questions, generate_questions_with_answers, remove_code_block_markers, showGraph
+from helpers import chat_generate_cypher, generate_questions, generate_questions_with_answers, remove_code_block_markers, showGraph, get_driver
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
 
 # Load environment variables
 load_dotenv(".env")
+
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -202,17 +203,8 @@ async def view_graph(graph_id: str = Query(..., description="The unique identifi
 @app.get("/generate-questions")
 async def get_questions(graph_id: str = Query(..., description="The unique identifier of the graph to generate questions from")):
     try:
-        # Initialize Neo4j connection
-        uri = os.getenv("NEO4J_URI")
-        username = os.getenv("NEO4J_USERNAME")
-        password = os.getenv("NEO4J_PASSWORD")
-        if not all([uri, username, password]):
-            raise HTTPException(status_code=500, detail="Missing Neo4j credentials in environment variables")
-        driver = GraphDatabase.driver(uri, auth=(username, password))
-        # Generate questions
+        # Generate questions (function handles its own connection)
         questions = generate_questions(graph_id)
-        # Close the driver
-        driver.close()
         return JSONResponse({
             "status": "success",
             "questions": questions,
@@ -225,22 +217,11 @@ async def get_questions(graph_id: str = Query(..., description="The unique ident
 @app.get("/generate-questions-with-answers")
 async def get_questions_with_answers(graph_id: str = Query(..., description="The unique identifier of the graph to generate questions and answers from")):
     try:
-        # Initialize Neo4j connection
-        uri = os.getenv("NEO4J_URI")
-        username = os.getenv("NEO4J_USERNAME")
-        password = os.getenv("NEO4J_PASSWORD")
-
-        if not all([uri, username, password]):
-            raise HTTPException(status_code=500, detail="Missing Neo4j credentials in environment variables")
-        driver = GraphDatabase.driver(uri, auth=(username, password))
-
-        # Generate questions with answers
+        # Generate questions with answers (function handles its own connection)
         qa_pairs = generate_questions_with_answers(graph_id)
 
         # Format the response
         formatted_qa = [{"question": q, "answer": a} for q, a in qa_pairs]
-        # Close the driver
-        driver.close()
 
         return JSONResponse({
             "status": "success",
@@ -255,15 +236,7 @@ async def get_questions_with_answers(graph_id: str = Query(..., description="The
 @app.get("/list-graphs")
 async def list_graphs():
     try:
-        # Initialize Neo4j connection
-        uri = os.getenv("NEO4J_URI")
-        username = os.getenv("NEO4J_USERNAME")
-        password = os.getenv("NEO4J_PASSWORD")
-
-        if not all([uri, username, password]):
-            raise HTTPException(status_code=500, detail="Missing Neo4j credentials in environment variables")
-
-        driver = GraphDatabase.driver(uri, auth=(username, password))
+        driver = get_driver()
         
         with driver.session() as session:
             # Query to get all distinct graph IDs with some metadata
@@ -302,15 +275,7 @@ async def list_graphs():
 @app.delete("/delete-graph")
 async def delete_graph(graph_id: str = Query(..., description="The unique identifier of the graph to delete")):
     try:
-        # Initialize Neo4j connection
-        uri = os.getenv("NEO4J_URI")
-        username = os.getenv("NEO4J_USERNAME")
-        password = os.getenv("NEO4J_PASSWORD")
-
-        if not all([uri, username, password]):
-            raise HTTPException(status_code=500, detail="Missing Neo4j credentials in environment variables")
-
-        driver = GraphDatabase.driver(uri, auth=(username, password))
+        driver = get_driver()
         
         with driver.session() as session:
             # Delete all nodes and relationships for the specified graph_id

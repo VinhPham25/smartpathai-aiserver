@@ -1,38 +1,14 @@
 import random
-from langchain_core.runnables import  RunnablePassthrough
-from langchain_core.prompts import ChatPromptTemplate
-from pydantic import BaseModel, Field
-from langchain_core.output_parsers import StrOutputParser
-from langchain_community.graphs import Neo4jGraph
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_community.chat_models import ChatOllama
-from langchain_experimental.graph_transformers import LLMGraphTransformer
-from neo4j import GraphDatabase
-from yfiles_jupyter_graphs import GraphWidget
-from langchain_community.vectorstores import Neo4jVector
-from langchain_community.document_loaders import TextLoader
-from langchain_community.vectorstores.neo4j_vector import remove_lucene_chars
-from langchain_ollama import OllamaEmbeddings
-import os
-from langchain_experimental.llms.ollama_functions import OllamaFunctions
-from neo4j import  Driver
-from dotenv import load_dotenv
-from pdfparser import PDFParser
 import os
 import openai
-load_dotenv(".env")
-import pdfplumber
-import pandas as pd
-from PIL import Image
-import pytesseract
-import io
-import numpy as np
-from typing import Dict, List, Union, Tuple
 import logging
-from langchain.docstore.document import Document
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from typing import Dict, List, Union, Tuple
+from neo4j import GraphDatabase
+from dotenv import load_dotenv
 
 from Neo4jHandler import Neo4jHandler
+
+load_dotenv(".env")
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 def update_schema(cypher_query, global_schema):
@@ -127,10 +103,7 @@ def remove_code_block_markers(text, language='cypher'):
     return cleaned_text
 
 def showGraph(graph_id):
-    driver = GraphDatabase.driver(
-        uri=os.environ["NEO4J_URI"],
-        auth=(os.environ["NEO4J_USERNAME"],
-        os.environ["NEO4J_PASSWORD"]))
+    driver = get_driver()
     session = driver.session()
     
     try:
@@ -138,7 +111,7 @@ def showGraph(graph_id):
         nodes_result = session.run("""
             MATCH (n) 
             WHERE n.graphId = $graph_id 
-            RETURN n, ID(n) as id
+            RETURN n, elementId(n) as id
         """, {"graph_id": graph_id})
         
         nodes = []
@@ -159,7 +132,7 @@ def showGraph(graph_id):
         rel_result = session.run("""
             MATCH (source)-[r]->(target)
             WHERE source.graphId = $graph_id AND target.graphId = $graph_id
-            RETURN ID(source) as source_id, ID(target) as target_id, 
+            RETURN elementId(source) as source_id, elementId(target) as target_id, 
                    type(r) as type, properties(r) as properties
         """, {"graph_id": graph_id})
         
@@ -187,10 +160,13 @@ def showGraph(graph_id):
         driver.close()
 
 
-driver = GraphDatabase.driver(
-    os.environ["NEO4J_URI"],
-    auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"])
-)
+# Create driver function to get fresh connection
+def get_driver():
+    load_dotenv(".env")  # Reload environment variables
+    return GraphDatabase.driver(
+        os.environ["NEO4J_URI"],
+        auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"])
+    )
 
 # Define known relationship types and corresponding question templates
 RELATION_QUESTIONS = {
@@ -243,16 +219,20 @@ def get_random_question(session, existing_questions, graph_id):
 
 # Generate 5 unique natural language questions from the graph
 def generate_questions(graph_id):
-    with driver.session() as session:
-        unique_questions = set()
-        while len(unique_questions) < 5:
-            question = get_random_question(session, unique_questions, graph_id)
-            if question:
-                unique_questions.add(question)
-            else:
-                break  # Stop if nothing new is found
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            unique_questions = set()
+            while len(unique_questions) < 5:
+                question = get_random_question(session, unique_questions, graph_id)
+                if question:
+                    unique_questions.add(question)
+                else:
+                    break  # Stop if nothing new is found
 
-        return list(unique_questions)
+            return list(unique_questions)
+    finally:
+        driver.close()
 
 # Run and print the generated questions
 # Removed immediate function call that would fail without graph_id
@@ -299,14 +279,17 @@ def get_random_question_with_answer(session, existing_questions, graph_id):
     return None
 
 def generate_questions_with_answers(graph_id):
-    with driver.session() as session:
-        qa_pairs = set()
-        while len(qa_pairs) < 5:
-            pair = get_random_question_with_answer(session, {q for q, _ in qa_pairs}, graph_id)
-            if pair:
-                qa_pairs.add(pair)
-            else:
-                break
-        return list(qa_pairs)
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            qa_pairs = set()
+            while len(qa_pairs) < 5:
+                pair = get_random_question_with_answer(session, {q for q, _ in qa_pairs}, graph_id)
+                if pair:
+                    qa_pairs.add(pair)
+                else:
+                    break
+            return list(qa_pairs)
+    finally:
+        driver.close()
 
-# Removed immediate function call that would fail without graph_id

@@ -40,6 +40,16 @@ This application takes academic PDFs as input, processes them using natural lang
    NEO4J_PASSWORD=your_neo4j_password
    ```
 
+   **Important Notes for Neo4j Aura:**
+   - Use `neo4j+ssc://` instead of `neo4j+s://` in your URI to avoid SSL certificate issues
+   - For Neo4j Aura, your username should be your instance ID (not "neo4j")
+   - Example for Aura:
+     ```
+     NEO4J_URI=neo4j+ssc://your-instance-id.databases.neo4j.io
+     NEO4J_USERNAME=your-instance-id
+     NEO4J_PASSWORD=your_generated_password
+     ```
+
    A template file named `.env.example` is provided for your convenience. You can copy it and replace the placeholder values:
    ```
    cp .env.example .env
@@ -114,6 +124,18 @@ The script will save the knowledge graph to a file named `knowledge_graph.json` 
 - Check that your Neo4j database is running and accessible
 - Verify that the environment variables in your `.env` file are correctly set
 - If facing issues with PDF processing, ensure the PDF is not encrypted and contains extractable text
+
+### Common Neo4j Issues
+
+**"Unable to retrieve routing information" error:**
+- Change your URI from `neo4j+s://` to `neo4j+ssc://` to bypass SSL certificate verification
+- For Neo4j Aura, ensure your username is your instance ID, not "neo4j"
+- Check that your Neo4j Aura instance is running and not paused
+
+**Authentication errors:**
+- Verify your Neo4j credentials are correct
+- For Aura, use your instance ID as the username
+- Ensure your password hasn't expired
 
 ## Example Usage
 
