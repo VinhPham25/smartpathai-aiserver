@@ -7,7 +7,8 @@ import uuid
 from neo4j import GraphDatabase
 from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
-from helpers import chat_generate_cypher, generate_questions, generate_questions_with_answers, remove_code_block_markers, showGraph, get_driver
+from helpers import (chat_generate_cypher, generate_questions, generate_questions_with_answers, 
+                  generate_langchain_questions, remove_code_block_markers, showGraph, get_driver)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
@@ -214,23 +215,17 @@ async def get_questions(graph_id: str = Query(..., description="The unique ident
         logger.error(f"Error generating questions: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/generate-questions-with-answers")
-async def get_questions_with_answers(graph_id: str = Query(..., description="The unique identifier of the graph to generate questions and answers from")):
+@app.get("/questions/{graph_id}")
+def get_questions(graph_id: str, use_langchain: bool = True):
+    """Get all questions with answers for a given graph"""
     try:
-        # Generate questions with answers (function handles its own connection)
-        qa_pairs = generate_questions_with_answers(graph_id)
-
-        # Format the response
-        formatted_qa = [{"question": q, "answer": a} for q, a in qa_pairs]
-
-        return JSONResponse({
-            "status": "success",
-            "qa_pairs": formatted_qa,
-            "graph_id": graph_id
-        })
-
+        if use_langchain:
+            questions = generate_langchain_questions(graph_id)
+        else:
+            questions = generate_questions_with_answers(graph_id)
+        return {"questions": questions}
     except Exception as e:
-        logger.error(f"Error generating questions with answers: {e}")
+        logger.error(f"Error generating questions: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/list-graphs")

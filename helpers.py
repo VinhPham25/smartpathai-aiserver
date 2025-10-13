@@ -2,9 +2,12 @@ import random
 import os
 import openai
 import logging
-from typing import Dict, List, Union, Tuple
+from typing import Dict, List, Union, Tuple, Literal
+from uuid import uuid4
 from neo4j import GraphDatabase
 from dotenv import load_dotenv
+from langchain.prompts import ChatPromptTemplate
+from langchain_openai import ChatOpenAI
 
 from Neo4jHandler import Neo4jHandler
 
@@ -290,6 +293,139 @@ def generate_questions_with_answers(graph_id):
                 else:
                     break
             return list(qa_pairs)
+    finally:
+        driver.close()
+
+def generate_langchain_questions(graph_id: str, num_questions: int = 5) -> List[dict]:
+    """Generate mixed MCQ and True/False questions using LangChain"""
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            # Get graph context
+            result = session.run("""
+                MATCH (t:Topic)
+                WHERE t.graphId = $graph_id
+                WITH t
+                OPTIONAL MATCH (t)-[r:HAS_DEFINITION]->(d:Definition)
+                OPTIONAL MATCH (t)-[r2:HAS_EXAMPLE]->(e:Example)
+                OPTIONAL MATCH (t)-[r3:HAS_SUBTOPIC]->(s:Topic)
+                RETURN {
+                    topic: t.name,
+                    definitions: collect(DISTINCT d.text),
+                    examples: collect(DISTINCT e.text),
+                    subtopics: collect(DISTINCT s.name),
+                    isSubtopic: exists((:`Topic`)-[:HAS_SUBTOPIC]->(t))
+                } as topicInfo
+            """, {"graph_id": graph_id})
+            
+            # Format the context
+            context_sections = []
+            for record in result:
+                info = record["topicInfo"]
+                topic_type = "subtopic" if info["isSubtopic"] else "main topic"
+                section = [f"Topic: {info['topic']} ({topic_type})"]
+                
+                if info["definitions"]:
+                    section.append("Definitions:")
+                    section.extend(f"- {d}" for d in info["definitions"])
+                
+                if info["examples"]:
+                    section.append("Examples:")
+                    section.extend(f"- {e}" for e in info["examples"])
+                
+                if info["subtopics"]:
+                    section.append("Subtopics:")
+                    section.extend(f"- {s}" for s in info["subtopics"])
+                
+                if any([info["definitions"], info["examples"], info["subtopics"]]):
+                    context_sections.append("\n".join(section))
+            
+            context = "\n\n".join(context_sections)
+            
+            # Initialize LangChain
+            llm = ChatOpenAI(temperature=0.7)
+            
+            # Create the prompt template
+            template = """Generate {num_questions} questions based on this academic content.
+            Mix multiple choice (MCQ) and true/false (TF) questions evenly.
+            
+            Content:
+            {context}
+            
+            Requirements:
+            1. For MCQ questions:
+               - Exactly 4 options labeled A) B) C) D)
+               - One clearly correct answer
+               - Plausible but incorrect distractors
+               - Options similar in length and style
+            
+            2. For True/False questions:
+               - Clear, unambiguous statements
+               - Mix of true and false statements
+               - Target specific concepts
+            
+            3. For all questions:
+               - One-sentence explanation of the correct answer
+               - Test understanding rather than just recall
+               - Keep academic tone
+               
+            Format each question as a JSON object:
+            {
+                "id": "uuid",
+                "type": "mcq" or "tf",
+                "question": "question text",
+                "correct_answer": "A/B/C/D for MCQ, T/F for true/false",
+                "explanation": "one sentence explanation",
+                "options": ["A) ...", "B) ...", "C) ...", "D) ..."] for MCQ, [] for T/F
+            }
+            """
+            
+            prompt = ChatPromptTemplate.from_template(template)
+            messages = prompt.format_messages(
+                num_questions=num_questions,
+                context=context
+            )
+            
+            # Generate questions
+            response = llm.invoke(messages)
+            questions = []
+            
+            # Parse the response into structured questions
+            try:
+                import json
+                response_text = response.content.strip()
+                if response_text.startswith('```json'):
+                    response_text = response_text[7:-3]  # Remove ```json and ```
+                questions_data = json.loads(f"[{response_text}]" if not response_text.startswith("[") else response_text)
+                
+                # Format questions with proper IDs and validation
+                for q in questions_data:
+                    q["id"] = q.get("id", str(uuid4()))
+                    if q["type"] == "mcq" and not q.get("options"):
+                        q["options"] = [
+                            "A) Missing option",
+                            "B) Missing option",
+                            "C) Missing option",
+                            "D) Missing option"
+                        ]
+                    questions.append({
+                        "kind": "question",
+                        "format": q["type"],
+                        "id": q["id"],
+                        "text": q["question"] + ("\n" + "\n".join(q["options"]) if q["type"] == "mcq" else ""),
+                        "correct_answer": q["correct_answer"],
+                        "explanation": q["explanation"]
+                    })
+                
+            except Exception as e:
+                logger.error(f"Error parsing questions: {str(e)}")
+                questions = []
+                
+            return questions
+            
+    except Exception as e:
+        logger.error(f"Error generating questions: {str(e)}")
+        raise
     finally:
         driver.close()
 
