@@ -1,5 +1,6 @@
 import random
 import os
+import json
 import openai
 import logging
 from typing import Dict, List, Union, Tuple, Literal
@@ -307,14 +308,19 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5) -> List[
                 WHERE t.graphId = $graph_id
                 WITH t
                 OPTIONAL MATCH (t)-[r:HAS_DEFINITION]->(d:Definition)
+                WITH t, collect(DISTINCT d.text) as definitions
                 OPTIONAL MATCH (t)-[r2:HAS_EXAMPLE]->(e:Example)
+                WITH t, definitions, collect(DISTINCT e.text) as examples
                 OPTIONAL MATCH (t)-[r3:HAS_SUBTOPIC]->(s:Topic)
+                WITH t, definitions, examples, collect(DISTINCT s.name) as subtopics
+                WITH t, definitions, examples, subtopics,
+                     exists((:`Topic`)-[:HAS_SUBTOPIC]->(t)) as isSubtopic
                 RETURN {
                     topic: t.name,
-                    definitions: collect(DISTINCT d.text),
-                    examples: collect(DISTINCT e.text),
-                    subtopics: collect(DISTINCT s.name),
-                    isSubtopic: exists((:`Topic`)-[:HAS_SUBTOPIC]->(t))
+                    definitions: definitions,
+                    examples: examples,
+                    subtopics: subtopics,
+                    isSubtopic: isSubtopic
                 } as topicInfo
             """, {"graph_id": graph_id})
             
@@ -369,15 +375,16 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5) -> List[
                - Test understanding rather than just recall
                - Keep academic tone
                
-            Format each question as a JSON object:
-            {
-                "id": "uuid",
+            Return each question in this exact format (do not include any other text):
+            {{
                 "type": "mcq" or "tf",
                 "question": "question text",
                 "correct_answer": "A/B/C/D for MCQ, T/F for true/false",
                 "explanation": "one sentence explanation",
                 "options": ["A) ...", "B) ...", "C) ...", "D) ..."] for MCQ, [] for T/F
-            }
+            }}
+            
+            Return all questions as a JSON array enclosed in square brackets. Each question should follow the exact format above.
             """
             
             prompt = ChatPromptTemplate.from_template(template)
@@ -390,15 +397,25 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5) -> List[
             response = llm.invoke(messages)
             questions = []
             
-            # Parse the response into structured questions
             try:
-                import json
+                # Get and clean up the response text
                 response_text = response.content.strip()
                 if response_text.startswith('```json'):
-                    response_text = response_text[7:-3]  # Remove ```json and ```
-                questions_data = json.loads(f"[{response_text}]" if not response_text.startswith("[") else response_text)
+                    response_text = response_text[7:]
+                if response_text.endswith('```'):
+                    response_text = response_text[:-3]
+                response_text = response_text.strip()
                 
-                # Format questions with proper IDs and validation
+                logger.info(f"Processing response text: {response_text[:200]}...")
+                
+                # Parse JSON and create questions
+                questions_data = json.loads(response_text)
+                if not isinstance(questions_data, list):
+                    questions_data = [questions_data]
+                
+                logger.info(f"Successfully parsed {len(questions_data)} questions")
+                
+                # Format each question
                 for q in questions_data:
                     q["id"] = q.get("id", str(uuid4()))
                     if q["type"] == "mcq" and not q.get("options"):
@@ -408,19 +425,30 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5) -> List[
                             "C) Missing option",
                             "D) Missing option"
                         ]
+                    # Format question text based on type
+                    question_text = q["question"]
+                    if q["type"] == "tf":
+                        question_text = f"True or False: {question_text}"
+                    elif q["type"] == "mcq":
+                        question_text = question_text + "\n" + "\n".join(q["options"])
+                    
                     questions.append({
                         "kind": "question",
                         "format": q["type"],
                         "id": q["id"],
-                        "text": q["question"] + ("\n" + "\n".join(q["options"]) if q["type"] == "mcq" else ""),
+                        "text": question_text,
                         "correct_answer": q["correct_answer"],
                         "explanation": q["explanation"]
                     })
-                
+            except json.JSONDecodeError as e:
+                logger.error(f"Failed to parse JSON response: {str(e)}")
+                logger.error(f"Raw response: {response_text}")
+                raise ValueError(f"Failed to parse questions: {str(e)}")
             except Exception as e:
-                logger.error(f"Error parsing questions: {str(e)}")
-                questions = []
-                
+                logger.error(f"Error processing questions: {str(e)}")
+                logger.error(f"Raw response: {response_text}")
+                raise ValueError(f"Error processing questions: {str(e)}")
+            
             return questions
             
     except Exception as e:

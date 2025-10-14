@@ -219,14 +219,45 @@ async def get_questions(graph_id: str = Query(..., description="The unique ident
 def get_questions(graph_id: str, use_langchain: bool = True):
     """Get all questions with answers for a given graph"""
     try:
-        if use_langchain:
-            questions = generate_langchain_questions(graph_id)
-        else:
-            questions = generate_questions_with_answers(graph_id)
-        return {"questions": questions}
+        # First verify the graph exists
+        driver = get_driver()
+        with driver.session() as session:
+            result = session.run("""
+                MATCH (n) 
+                WHERE n.graphId = $graph_id 
+                RETURN count(n) as node_count
+            """, {"graph_id": graph_id})
+            record = result.single()
+            if not record or record["node_count"] == 0:
+                logger.error(f"Graph {graph_id} not found")
+                raise HTTPException(status_code=404, detail=f"Graph {graph_id} not found")
+            
+            logger.info(f"Found graph {graph_id} with {record['node_count']} nodes")
+            
+            # Generate questions
+            if use_langchain:
+                logger.info(f"Using LangChain to generate questions for graph {graph_id}")
+                questions = generate_langchain_questions(graph_id)
+            else:
+                logger.info(f"Using legacy method to generate questions for graph {graph_id}")
+                questions = generate_questions_with_answers(graph_id)
+                
+            if not questions:
+                logger.warning(f"No questions generated for graph {graph_id}")
+                return {"questions": [], "warning": "No questions could be generated"}
+                
+            logger.info(f"Successfully generated {len(questions)} questions")
+            return {"questions": questions}
+            
+    except HTTPException as he:
+        raise he
     except Exception as e:
-        logger.error(f"Error generating questions: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error generating questions for graph {graph_id}: {str(e)}")
+        logger.exception("Full traceback:")
+        raise HTTPException(status_code=500, detail=f"Failed to generate questions: {str(e)}")
+    finally:
+        if 'driver' in locals():
+            driver.close()
 
 @app.get("/list-graphs")
 async def list_graphs():
