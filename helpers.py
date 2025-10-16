@@ -376,13 +376,34 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5) -> List[
             llm = ChatOpenAI(temperature=0.7, model="gpt-4o-mini")
             used_topics = set()
             questions = []
-            # Generate questions one at a time
-            for i in range(num_questions):
+            attempts = 0
+            max_attempts = num_questions * 2  # Allow some extra attempts in case of failures
+            
+            # Get all available topics first
+            topic_result = session.run("""
+                MATCH (t:Topic)
+                WHERE t.graphId = $graph_id
+                RETURN t.name as topic
+            """, {"graph_id": graph_id})
+            available_topics = [record["topic"] for record in topic_result]
+            
+            if not available_topics:
+                logger.warning("No topics found in graph")
+                return []
+            
+            while len(questions) < num_questions and attempts < max_attempts:
+                attempts += 1
                 question_type = random.choice(["mcq", "tf"])
+                
+                # Reset used_topics if we've used all topics but still need questions
+                if len(used_topics) == len(available_topics):
+                    logger.info("Resetting used topics to generate more questions")
+                    used_topics.clear()
+                
                 topic_data = get_single_topic_context(session, graph_id, used_topics)
                 if not topic_data or not topic_data["context"]:
-                    logger.warning(f"No more topics available after {i} questions")
-                    break
+                    logger.info("Skipping iteration due to no topic data")
+                    continue  # Try again with a fresh topic
                 used_topics.add(topic_data["topic_name"])
 
                 if question_type == "mcq":
@@ -475,11 +496,11 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5) -> List[
                     })
 
                 except json.JSONDecodeError as e:
-                    logger.error(f"Failed to parse JSON for question {i+1}: {str(e)}")
+                    logger.error(f"Failed to parse JSON after {len(questions)} questions: {str(e)}")
                     logger.error(f"Raw response: {response_text}")
                     continue
                 except Exception as e:
-                    logger.error(f"Error generating question {i+1}: {str(e)}")
+                    logger.error(f"Error generating question after {len(questions)} questions: {str(e)}")
                     continue
 
             return questions
