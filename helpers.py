@@ -41,36 +41,47 @@ def chat_generate_cypher(text, global_schema, graph_id):
     schema_summary = get_schema_summary(global_schema)
 
     prompt = f"""
-    You are a helpful assistant. Generate a valid Cypher query for a Neo4j database
-    from the following academic textbook text. Extract key topics from the academic
-    textbook text and structure them as follows:
+    You are a helpful assistant. 
+    
+    Goal: Generate a valid Cypher query for a Neo4j database from the following file about an academic subject. Extract key topics from the academic
+    subject text and represent them in the graph database.
+    
+    Structure: structure the graph nodes and relationships as follows:
       - A Topic node for primary subjects that appear as independent concepts.
       - A Definition node containing key explanations, directly linked to the relevant topic.
       - An Example node illustrating the concept.
-      - When applicable, Subtopic nodes only if the concept is explicitly a subset (ex. method) of a main topic
+      - When applicable, create Subtopic nodes only if the concept is explicitly a subset (ex. method) of a main topic
+      - When applicable, a Source node for citations or references to specific information (if any are present in the text).
 
     Use these standardized property names for each node type:
-      - For Topic and Subtopic nodes: use 'name' property for the concept name
+      - For Topic and Subtopic nodes: use 'name' property for the concept name and include a 'confidence' property initially set to 0.5
       - For Definition nodes: use 'text' property for the explanation text
       - For Example nodes: use 'text' property for the example text
+      - For Source nodes: use 'text' property for the reference text
 
     Connect them using the below when applicable:
       - HAS_DEFINITION should link the main topic or subtopics to their definitions.
-      - HAS_SUBTOPIC should link the main topic to any relevant subtopics.
       - HAS_EXAMPLE should link main topic or subtopics to their relevant examples.
+      - PREREQUISITE_OF should link topics that are prerequisites for understanding other topics. The direction should point from prerequisite to dependent topic.
+      - SOURCED_FROM should link any node to its source reference.
+      - LEADS_TO should link nodes in a cause and effect relationship, pointing from cause to effect. 
+      - APPLICATION_OF should link a topic to a subtopic that represents the topic's practical application.
     
     IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.
     This is critical for separating different graphs in the database.
 
-    Output only the raw Cypher query and make sure to have the metadata in each node
-    based on the given text as flat text properties. Do not create duplicate nodes—if a concept already exists as a Topic,
-    do not create it again as a Subtopic.
+    Output: Output only the raw Cypher query and make sure to have the metadata in each node based on the given text as flat text properties. 
+    
+    Rules:
+    - Use MERGE statements to "add" nodes nodes and avoid making duplicate nodes.
+    - Ensure all nodes and relationships include the 'graphId' property with the provided graph_id.
+    - All nodes should connect to another node via at least one relationship. Do not create isolated nodes
+    - Only create Subtopic nodes for concepts that are explicitly subtopics of main topics.
+    - Do not create duplicate nodes; if a concept already exists as a Topic, do not create it again as a Subtopic.
+    - Do not include any explanations or apologies in your responses.
 
     Previous generated cypher queries:
     {schema_summary}
-
-    Note: Do not include any explanations or apologies in your responses. Also do
-    not duplicate any existing nodes.
 
     Text: {text}
     """
@@ -89,6 +100,56 @@ def chat_generate_cypher(text, global_schema, graph_id):
         logger.error(f"Error generating Cypher query: {str(e)}")
         raise  # Re-raise the exception to handle it in the API
 
+def chat_generate_conversation_response(user_prompt, graph_id):
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+        
+    openai.api_key = api_key
+    graph_status = showGraph(graph_id)
+
+    prompt = f"""
+    You are a helpful learning assistant. 
+    
+    Goal: Generate a natural language text response valid to a user's question or statement referring to an academic subject. Analyze the current graph database
+    for nodes that are relevant to the user's input. From these nodes, scan the graph to find relationships that lead into and out of these nodes.
+    Extract key concepts, summaries, and topics to best answer the user's prompt. Formulate your response based on the graph status and the user's input.
+    
+    Structure: structure the output as one or multiple paragraphs of text that directly address the user's prompt.
+      - Answer the question directly in one or more paragraphs.
+      - Use examples or definitions from the graph to support your answer when applicable.
+      - Explain further by connecting relevant topics from the graph database.
+      - If the user's prompt is vague or unrelated to the graph content, politely ask for clarification or more specific questions.
+      - End the response with an open-ended question to encourage further discussion.
+    
+    IMPORTANT: If the user doesn't ask a relevant question and just makes a statement, respond with a reasonable answer that would abide by natural
+    language and normal conversation to keep the conversation going. Answer as if you are a human tutor talking to another human student.
+      
+    Output: Output only the paragraphs that directly answer the user's question. Format the output in conversational english to help the user understand.
+    
+    Rules:
+    - The output paragraphs must be relevant to the user's prompt and based on the graph content.
+    - Use information only from the graph status provided.
+    - Ensure clarity and coherence in the response.
+
+    Current Graph Status: {graph_status}
+
+    User Prompt: {user_prompt}
+    """
+
+    try:
+        response = openai.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": prompt}],
+        )
+
+        chatbot_response = response.choices[0].message.content.strip()
+        return chatbot_response
+
+    except Exception as e:
+        logger.error(f"Error generating Chatbot Response: {str(e)}")
+        raise  # Re-raise the exception to handle it in the API
+
 def remove_code_block_markers(text, language='cypher'):
     lines = text.strip().split('\n')
     if lines and lines[0].startswith(f'```{language}'):
@@ -101,6 +162,7 @@ def remove_code_block_markers(text, language='cypher'):
         logging.warning("The input does not end with the expected code block marker.")
     cleaned_text = '\n'.join(lines)
     return cleaned_text
+
 
 def showGraph(graph_id):
     driver = get_driver()
@@ -293,3 +355,7 @@ def generate_questions_with_answers(graph_id):
     finally:
         driver.close()
 
+
+
+
+#Next Step: trying seeing if you can make a node larger by scanning through the cypher query and changing nodes that have at least X amount of relationships
