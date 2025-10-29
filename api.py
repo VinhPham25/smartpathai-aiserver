@@ -1,6 +1,7 @@
-from fastapi import FastAPI, UploadFile, HTTPException, Query
+from fastapi import FastAPI, UploadFile, HTTPException, Query, Body
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
+from typing import Dict, Optional
 import shutil
 import os
 import uuid
@@ -215,40 +216,48 @@ async def get_questions(graph_id: str = Query(..., description="The unique ident
         logger.error(f"Error generating questions: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/questions/{graph_id}")
-def get_questions(graph_id: str, use_langchain: bool = True):
+@app.post("/questions/{graph_id}")
+def get_questions(
+    graph_id: str,
+    use_langchain: bool = True,
+    progress: Optional[Dict] = Body(default=None)
+):
     """Get all questions with answers for a given graph"""
     try:
         # First verify the graph exists
         driver = get_driver()
         with driver.session() as session:
             result = session.run("""
-                MATCH (n) 
-                WHERE n.graphId = $graph_id 
+                MATCH (n)
+                WHERE n.graphId = $graph_id
                 RETURN count(n) as node_count
             """, {"graph_id": graph_id})
             record = result.single()
             if not record or record["node_count"] == 0:
                 logger.error(f"Graph {graph_id} not found")
                 raise HTTPException(status_code=404, detail=f"Graph {graph_id} not found")
-            
+
             logger.info(f"Found graph {graph_id} with {record['node_count']} nodes")
-            
+
+            # Log progress data if provided
+            if progress:
+                logger.info(f"Progress data received: {progress}")
+
             # Generate questions
             if use_langchain:
                 logger.info(f"Using LangChain to generate questions for graph {graph_id}")
-                questions = generate_langchain_questions(graph_id)
+                questions = generate_langchain_questions(graph_id, progress_dict=progress)
             else:
                 logger.info(f"Using legacy method to generate questions for graph {graph_id}")
                 questions = generate_questions_with_answers(graph_id)
-                
+
             if not questions:
                 logger.warning(f"No questions generated for graph {graph_id}")
                 return {"questions": [], "warning": "No questions could be generated"}
-                
+
             logger.info(f"Successfully generated {len(questions)} questions")
             return {"questions": questions}
-            
+
     except HTTPException as he:
         raise he
     except Exception as e:

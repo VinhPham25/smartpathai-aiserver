@@ -59,6 +59,7 @@ def chat_generate_cypher(text, global_schema, graph_id):
 
     Use these standardized property names for each node type:
       - For Topic and Subtopic nodes: use 'name' property for the concept name
+      - For Topic nodes: must also include 'topicID' property set to apoc.create.uuid()
       - For Definition nodes: use 'text' property for the explanation text
       - For Example nodes: use 'text' property for the example text
 
@@ -69,6 +70,9 @@ def chat_generate_cypher(text, global_schema, graph_id):
 
     IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.
     This is critical for separating different graphs in the database.
+
+    IMPORTANT: For each Topic node, you MUST include 'topicID: apoc.create.uuid()' as a property.
+    Example: CREATE (t:Topic {{name: "Machine Learning", graphId: "{graph_id}", topicID: apoc.create.uuid()}})
 
     Output only the raw Cypher query and make sure to have the metadata in each node
     based on the given text as flat text properties. Do not create duplicate nodes—if a concept already exists as a Topic,
@@ -308,20 +312,16 @@ def generate_questions_with_answers(graph_id):
         driver.close()
 
 
-def get_single_topic_context(session, graph_id: str, used_topics: set) -> dict:
-    """Fetch a single rich topic with all its context"""
-    # Query to get one topic with richness scoring, excluding already used topics
+def get_single_topic_context(session, graph_id: str, used_topics: set, confidence_dict: Dict[str, float] = None) -> dict:
+    """
+    Fetch a single rich topic with all its context and confidence score.
+    Prioritizes topics with low confidence scores (< 0.5) if confidence_dict is provided.
+    """
+    # Query to get all available topics with their properties
     query = """
         MATCH (t:Topic)
         WHERE t.graphId = $graph_id
         AND NOT t.name IN $used_topics
-        WITH t,
-             COUNT { (t)-[:HAS_DEFINITION]->() } +
-             COUNT { (t)-[:HAS_EXAMPLE]->() } +
-             COUNT { (t)-[:HAS_SUBTOPIC]->() } AS richness,
-             rand() AS r
-        ORDER BY richness DESC, r
-        LIMIT 1
         OPTIONAL MATCH (t)-[:HAS_DEFINITION]->(d:Definition)
         WHERE d.graphId = $graph_id
         WITH t, collect(DISTINCT d.text) as definitions
@@ -333,19 +333,69 @@ def get_single_topic_context(session, graph_id: str, used_topics: set) -> dict:
         WITH t, definitions, examples, collect(DISTINCT s.name) as subtopics
         RETURN {
             topic: t.name,
+            topicID: t.topicID,
             definitions: definitions,
             examples: examples,
-            subtopics: subtopics
+            subtopics: subtopics,
+            exposure_count: COALESCE(t.exposure_count, 0)
         } as topicInfo
     """
 
     result = session.run(query, {"graph_id": graph_id, "used_topics": list(used_topics)})
-    record = result.single()
+    topics = list(result)
 
-    if not record:
+    if not topics:
         return None
 
-    info = record["topicInfo"]
+    # If we have confidence data, prioritize low-confidence topics
+    if confidence_dict:
+        # Separate topics into low confidence (< 0.5) and others
+        low_confidence_topics = []
+        other_topics = []
+
+        for record in topics:
+            info = record["topicInfo"]
+            topic_id = info["topicID"]
+            confidence = confidence_dict.get(topic_id, 0.0)  # Default to 0.0 for new topics
+
+            if confidence < 0.5:
+                low_confidence_topics.append((record, confidence))
+            else:
+                other_topics.append((record, confidence))
+
+        # 80% chance to pick from low confidence topics if available
+        if low_confidence_topics and random.random() < 0.8:
+            # Pick from low confidence topics, weighted by how low the confidence is
+            # Lower confidence = higher priority
+            weights = [1.0 - conf for _, conf in low_confidence_topics]
+            selected_record = random.choices([rec for rec, _ in low_confidence_topics], weights=weights, k=1)[0]
+        elif other_topics:
+            # Pick randomly from other topics
+            selected_record = random.choice([rec for rec, _ in other_topics])
+        elif low_confidence_topics:
+            # Fallback to low confidence if no other topics
+            selected_record = random.choice([rec for rec, _ in low_confidence_topics])
+        else:
+            return None
+    else:
+        # No confidence data, pick randomly with richness scoring
+        topics_with_richness = []
+        for record in topics:
+            info = record["topicInfo"]
+            richness = len(info["definitions"]) + len(info["examples"]) + len(info["subtopics"])
+            topics_with_richness.append((record, richness))
+
+        # Sort by richness and add some randomness
+        topics_with_richness.sort(key=lambda x: x[1], reverse=True)
+        # Pick from top 50% with randomness
+        top_half = max(1, len(topics_with_richness) // 2)
+        selected_record = random.choice(topics_with_richness[:top_half])[0]
+
+    info = selected_record["topicInfo"]
+
+    # Get confidence score for this topic
+    topic_id = info["topicID"]
+    confidence = confidence_dict.get(topic_id, 0.0) if confidence_dict else 0.0
 
     # Format the context
     section = [f"Topic: {info['topic']}"]
@@ -364,12 +414,59 @@ def get_single_topic_context(session, graph_id: str, used_topics: set) -> dict:
 
     return {
         "topic_name": info["topic"],
-        "context": "\n".join(section) if any([info["definitions"], info["examples"], info["subtopics"]]) else None
+        "topic_id": info["topicID"],
+        "context": "\n".join(section) if any([info["definitions"], info["examples"], info["subtopics"]]) else None,
+        "exposure_count": info["exposure_count"],
+        "confidence_score": confidence
     }
 
 
-def generate_langchain_questions(graph_id: str, num_questions: int = 5) -> List[dict]:
-    """Generate mixed MCQ and True/False questions using LangChain with on-demand RAG"""
+def select_question_type_by_confidence(confidence_score: float) -> Tuple[str, str]:
+    """
+    Select question type and difficulty based on confidence score:
+    - Low confidence (0.0 - 0.4): True/False or basic MCQ
+    - Medium confidence (0.4 - 0.7): More complex MCQ
+    - High confidence (0.7 - 1.0): Complex MCQ
+
+    Returns:
+        Tuple of (question_type, difficulty_level)
+    """
+    if confidence_score < 0.4:
+        # Low confidence: mostly TF (70%) or basic MCQ (30%)
+        if random.random() < 0.7:
+            return ("tf", "basic")
+        else:
+            return ("mcq", "basic")
+    elif confidence_score < 0.7:
+        # Medium confidence: complex MCQ
+        return ("mcq", "medium")
+    else:
+        # High confidence: complex MCQ
+        return ("mcq", "complex")
+
+
+def update_topic_exposure(session, graph_id: str, topic_name: str):
+    """Increment exposure count for a topic"""
+    query = """
+        MATCH (t:Topic {name: $topic_name, graphId: $graph_id})
+        SET t.exposure_count = COALESCE(t.exposure_count, 0) + 1
+        RETURN t.exposure_count as new_count
+    """
+    result = session.run(query, {"topic_name": topic_name, "graph_id": graph_id})
+    record = result.single()
+    if record:
+        logger.info(f"Updated exposure count for '{topic_name}' to {record['new_count']}")
+
+
+def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress_dict: Dict = None) -> List[dict]:
+    """
+    Generate mixed questions using LangChain with confidence-based topic selection and difficulty.
+
+    Args:
+        graph_id: The graph to generate questions from
+        num_questions: Number of questions to generate
+        progress_dict: Dict mapping topicID to confidence score (0.0-1.0)
+    """
     driver = get_driver()
     try:
         with driver.session() as session:
@@ -378,7 +475,13 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5) -> List[
             questions = []
             attempts = 0
             max_attempts = num_questions * 2  # Allow some extra attempts in case of failures
-            
+
+            # Convert progress_dict keys from conceptId to topicID if needed
+            # Assuming progress_dict already uses topicID as keys
+            confidence_dict = progress_dict if progress_dict else {}
+
+            logger.info(f"Starting question generation with confidence data for {len(confidence_dict)} topics")
+
             # Get all available topics first
             topic_result = session.run("""
                 MATCH (t:Topic)
@@ -386,63 +489,125 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5) -> List[
                 RETURN t.name as topic
             """, {"graph_id": graph_id})
             available_topics = [record["topic"] for record in topic_result]
-            
+
             if not available_topics:
                 logger.warning("No topics found in graph")
                 return []
-            
+
             while len(questions) < num_questions and attempts < max_attempts:
                 attempts += 1
-                question_type = random.choice(["mcq", "tf"])
-                
+
                 # Reset used_topics if we've used all topics but still need questions
                 if len(used_topics) == len(available_topics):
                     logger.info("Resetting used topics to generate more questions")
                     used_topics.clear()
-                
-                topic_data = get_single_topic_context(session, graph_id, used_topics)
+
+                # Get topic with confidence-based prioritization
+                topic_data = get_single_topic_context(session, graph_id, used_topics, confidence_dict)
                 if not topic_data or not topic_data["context"]:
                     logger.info("Skipping iteration due to no topic data")
                     continue  # Try again with a fresh topic
                 used_topics.add(topic_data["topic_name"])
 
+                # Select question type and difficulty based on confidence score
+                question_type, difficulty = select_question_type_by_confidence(topic_data["confidence_score"])
+
+                logger.info(f"Topic: {topic_data['topic_name']}, Confidence: {topic_data['confidence_score']:.2f}, Type: {question_type}, Difficulty: {difficulty}")
+
+                # Update exposure count after selecting this topic
+                update_topic_exposure(session, graph_id, topic_data["topic_name"])
+
                 if question_type == "mcq":
-                    template = """Generate ONE multiple choice question based on this academic content.
-                    
-                                Content:
-                                {context}
-                                
-                                Requirements:
-                                - Exactly 4 options labeled A) B) C) D)
-                                - One clearly correct answer
-                                - Plausible but incorrect distractors
-                                - Options similar in length and style
-                                - One-sentence explanation of the correct answer
-                                - Test understanding rather than just recall
-                                - Keep academic tone
-                                
-                                Return the question in this exact JSON format (no other text):
-                                {{
-                                    "type": "mcq",
-                                    "question": "question text",
-                                    "correct_answer": "A/B/C/D",
-                                    "explanation": "one sentence explanation",
-                                    "options": ["A) ...", "B) ...", "C) ...", "D) ..."]
-                                }}
-                                """
+                    if difficulty == "basic":
+                        template = """Generate ONE BASIC multiple choice question based on this academic content.
+
+                                    Content:
+                                    {context}
+
+                                    Difficulty: BASIC - Test recall and basic understanding
+                                    Requirements:
+                                    - Exactly 4 options labeled A) B) C) D)
+                                    - Focus on definitions, key terms, or straightforward concepts
+                                    - One clearly correct answer
+                                    - Distractors should be clearly wrong to someone who understood the material
+                                    - Options similar in length and style
+                                    - One-sentence explanation of the correct answer
+                                    - Keep academic tone
+
+                                    Return the question in this exact JSON format (no other text):
+                                    {{
+                                        "type": "mcq",
+                                        "question": "question text",
+                                        "correct_answer": "A/B/C/D",
+                                        "explanation": "one sentence explanation",
+                                        "options": ["A) ...", "B) ...", "C) ...", "D) ..."]
+                                    }}
+                                    """
+                    elif difficulty == "medium":
+                        template = """Generate ONE MEDIUM difficulty multiple choice question based on this academic content.
+
+                                    Content:
+                                    {context}
+
+                                    Difficulty: MEDIUM - Test application and comprehension
+                                    Requirements:
+                                    - Exactly 4 options labeled A) B) C) D)
+                                    - Require applying concepts or analyzing relationships
+                                    - One clearly correct answer
+                                    - Plausible but incorrect distractors that test deeper understanding
+                                    - Options similar in length and style
+                                    - One-sentence explanation of the correct answer
+                                    - Keep academic tone
+
+                                    Return the question in this exact JSON format (no other text):
+                                    {{
+                                        "type": "mcq",
+                                        "question": "question text",
+                                        "correct_answer": "A/B/C/D",
+                                        "explanation": "one sentence explanation",
+                                        "options": ["A) ...", "B) ...", "C) ...", "D) ..."]
+                                    }}
+                                    """
+                    else:  # complex
+                        template = """Generate ONE COMPLEX multiple choice question based on this academic content.
+
+                                    Content:
+                                    {context}
+
+                                    Difficulty: COMPLEX - Test synthesis, evaluation, and mastery
+                                    Requirements:
+                                    - Exactly 4 options labeled A) B) C) D)
+                                    - Require synthesizing multiple concepts or evaluating scenarios
+                                    - Test edge cases, exceptions, or nuanced understanding
+                                    - One clearly correct answer
+                                    - Very plausible distractors that might seem correct without deep knowledge
+                                    - Options similar in length and style
+                                    - One-sentence explanation of the correct answer
+                                    - Keep academic tone
+
+                                    Return the question in this exact JSON format (no other text):
+                                    {{
+                                        "type": "mcq",
+                                        "question": "question text",
+                                        "correct_answer": "A/B/C/D",
+                                        "explanation": "one sentence explanation",
+                                        "options": ["A) ...", "B) ...", "C) ...", "D) ..."]
+                                    }}
+                                    """
                 else:  # tf
                     template = """Generate ONE true/false question based on this academic content.
 
                                 Content:
                                 {context}
-                                
+
+                                Difficulty: BASIC - Test fundamental understanding
                                 Requirements:
                                 - Clear, unambiguous statement
                                 - Target specific concepts from the content
+                                - Test basic recall and comprehension
                                 - One-sentence explanation of the correct answer
-                                - Test understanding rather than just recall
                                 - Keep academic tone
-                                
+
                                 Return the question in this exact JSON format (no other text):
                                 {{
                                     "type": "tf",
@@ -492,7 +657,9 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5) -> List[
                         "id": q["id"],
                         "text": question_text,
                         "correct_answer": q["correct_answer"],
-                        "explanation": q["explanation"]
+                        "explanation": q["explanation"],
+                        "topic_id": topic_data["topic_id"],
+                        "difficulty": difficulty
                     })
 
                 except json.JSONDecodeError as e:
