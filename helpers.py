@@ -356,9 +356,9 @@ def get_single_topic_context(session, graph_id: str, used_topics: set, confidenc
         for record in topics:
             info = record["topicInfo"]
             topic_id = info["topicID"]
-            confidence = confidence_dict.get(topic_id, 0.0)  # Default to 0.0 for new topics
+            confidence = confidence_dict.get(topic_id, 0.5)  # Default to 0.5 for new topics
 
-            if confidence < 0.5:
+            if confidence <= 0.5:
                 low_confidence_topics.append((record, confidence))
             else:
                 other_topics.append((record, confidence))
