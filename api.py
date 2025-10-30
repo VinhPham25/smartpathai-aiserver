@@ -9,10 +9,12 @@ from neo4j import GraphDatabase
 from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
 from helpers import (chat_generate_cypher, generate_questions, generate_questions_with_answers, 
-                  generate_langchain_questions, remove_code_block_markers, showGraph, get_driver)
+                  generate_langchain_questions, remove_code_block_markers, showGraph, get_driver,
+                  verify_user_answer, update_confidence_score, get_user_progress)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
+from pydantic import BaseModel
 
 # Load environment variables
 load_dotenv(".env")
@@ -219,8 +221,8 @@ async def get_questions(graph_id: str = Query(..., description="The unique ident
 @app.post("/questions/{graph_id}")
 def get_questions(
     graph_id: str,
+    user_id: str = Query(None, description="Optional user ID to tailor questions to their progress."),
     use_langchain: bool = True,
-    progress: Optional[Dict] = Body(default=None)
 ):
     """Get all questions with answers for a given graph"""
     try:
@@ -239,9 +241,11 @@ def get_questions(
 
             logger.info(f"Found graph {graph_id} with {record['node_count']} nodes")
 
-            # Log progress data if provided
-            if progress:
-                logger.info(f"Progress data received: {progress}")
+            # Fetch user progress if user_id is provided
+            progress = {}
+            if user_id:
+                logger.info(f"Fetching progress for user {user_id}")
+                progress = get_user_progress(user_id, graph_id)
 
             # Generate questions
             if use_langchain:
@@ -334,6 +338,35 @@ async def delete_graph(graph_id: str = Query(..., description="The unique identi
         
     except Exception as e:
         logger.error(f"Error deleting graph: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+class VerifyAnswerRequest(BaseModel):
+    userId: str
+    conceptId: str
+    isRetry: bool
+    question: str
+    userAnswer: str
+    correctAnswer: str
+
+@app.post("/verify-answer")
+async def verify_answer(request: VerifyAnswerRequest):
+    try:
+        # This will be implemented in the next steps
+        is_correct, feedback, follow_up_question = await verify_user_answer(
+            request.question, request.userAnswer, request.correctAnswer
+        )
+
+        # Update confidence score
+        await update_confidence_score(request.userId, request.conceptId, is_correct, request.isRetry)
+
+        return JSONResponse({
+            "status": "success",
+            "isCorrect": is_correct,
+            "feedback": feedback,
+            "followUpQuestion": follow_up_question
+        })
+    except Exception as e:
+        logger.error(f"Error verifying answer: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/")

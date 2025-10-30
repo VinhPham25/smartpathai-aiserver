@@ -3,7 +3,7 @@ import os
 import json
 import openai
 import logging
-from typing import Dict, List, Union, Tuple
+from typing import Dict, List, Union, Tuple, Optional
 from uuid import uuid4
 from neo4j import GraphDatabase
 from dotenv import load_dotenv
@@ -182,6 +182,57 @@ def get_driver():
     )
 
 
+async def verify_user_answer(question: str, user_answer: str, correct_answer: str) -> Tuple[bool, str, Optional[str]]:
+    """
+    Verifies a user's answer using OpenAI's GPT model, providing a score, feedback, and a potential follow-up question.
+    """
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+
+    from openai import AsyncOpenAI
+    client = AsyncOpenAI(api_key=api_key)
+
+    prompt = f"""
+    You are an AI grader. Your task is to evaluate a user's answer to a question based on a provided correct answer.
+    Provide a score from 0 to 100, where 100 is perfectly correct.
+    Also, provide constructive feedback for the user.
+    If the score is below 70, generate a follow-up question to help the user better understand the concept.
+
+    The response MUST be in this exact JSON format:
+    {{
+        "score": <score_integer>,
+        "feedback": "...",
+        "followUpQuestion": "..."
+    }}
+
+    Question: {question}
+    Correct Answer: {correct_answer}
+    User's Answer: {user_answer}
+    """
+
+    try:
+        completion = await client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_object"},
+        )
+
+        response_content = completion.choices[0].message.content
+        if not response_content:
+            raise ValueError("No content in OpenAI response")
+
+        result = json.loads(response_content)
+        is_correct = result.get("score", 0) >= 70
+        feedback = result.get("feedback", "No feedback provided.")
+        follow_up_question = result.get("followUpQuestion") if not is_correct else None
+
+        return is_correct, feedback, follow_up_question
+
+    except Exception as e:
+        logger.error(f"Error verifying answer with OpenAI: {str(e)}")
+        raise
+
 # Define known relationship types and corresponding question templates
 RELATION_QUESTIONS = {
     "HAS_DEFINITION": lambda t, d: f"What is {t}?",
@@ -312,6 +363,79 @@ def generate_questions_with_answers(graph_id):
         driver.close()
 
 
+def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
+    """
+    Fetches a user's confidence scores for all topics in a given graph.
+    """
+    if not user_id:
+        return {}
+
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            result = session.run("""
+                MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(t:Topic)
+                WHERE t.graphId = $graph_id
+                RETURN t.topicID as topicId, r.confidenceScore as score
+            """, {"user_id": user_id, "graph_id": graph_id})
+
+            progress_dict = {record["topicId"]: record["score"] for record in result}
+            logger.info(f"Fetched progress for user {user_id} on graph {graph_id}: {len(progress_dict)} topics found.")
+            return progress_dict
+    except Exception as e:
+        logger.error(f"Error fetching user progress: {str(e)}")
+        return {}
+    finally:
+        driver.close()
+
+
+async def update_confidence_score(user_id: str, concept_id: str, is_correct: bool, is_retry: bool):
+    """
+    Updates the confidence score for a user on a specific concept.
+    """
+    if not user_id or not concept_id:
+        logger.warning("Skipping confidence score update: missing user_id or concept_id.")
+        return
+
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            # Find the current progress or create a new one
+            result = session.run("""
+                MERGE (u:User {id: $user_id})
+                MERGE (t:Topic {topicID: $concept_id})
+                MERGE (u)-[r:HAS_PROGRESS]->(t)
+                ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
+                ON MATCH SET r.updatedAt = timestamp()
+                RETURN r.confidenceScore as score
+            """, {"user_id": user_id, "concept_id": concept_id})
+
+            current_score = result.single()["score"]
+
+            # Update score
+            if is_correct:
+                current_score += 0.1 if not is_retry else 0.05
+            else:
+                current_score -= 0.1
+
+            # Clamp score between 0 and 1
+            new_score = max(0, min(1, current_score))
+
+            # Save the new score
+            session.run("""
+                MATCH (:User {id: $user_id})-[r:HAS_PROGRESS]->(:Topic {topicID: $concept_id})
+                SET r.confidenceScore = $new_score
+            """, {"user_id": user_id, "concept_id": concept_id, "new_score": new_score})
+
+            logger.info(f"Updated confidence for user {user_id} on concept {concept_id} to {new_score}")
+
+    except Exception as e:
+        logger.error(f"Error updating confidence score: {str(e)}")
+        raise
+    finally:
+        driver.close()
+
+
 def get_single_topic_context(session, graph_id: str, used_topics: set, confidence_dict: Dict[str, float] = None) -> dict:
     """
     Fetch a single rich topic with all its context and confidence score.
@@ -356,7 +480,7 @@ def get_single_topic_context(session, graph_id: str, used_topics: set, confidenc
         for record in topics:
             info = record["topicInfo"]
             topic_id = info["topicID"]
-            confidence = confidence_dict.get(topic_id, 0.5)  # Default to 0.5 for new topics
+            confidence = confidence_dict.get(topic_id, 0.5)  # Default to 0.0 for new topics
 
             if confidence <= 0.5:
                 low_confidence_topics.append((record, confidence))
@@ -395,7 +519,7 @@ def get_single_topic_context(session, graph_id: str, used_topics: set, confidenc
 
     # Get confidence score for this topic
     topic_id = info["topicID"]
-    confidence = confidence_dict.get(topic_id, 0.0) if confidence_dict else 0.0
+    confidence = confidence_dict.get(topic_id, 0.5) if confidence_dict else 0.5
 
     # Format the context
     section = [f"Topic: {info['topic']}"]
