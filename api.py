@@ -272,42 +272,49 @@ def get_questions(
     use_langchain: bool = True,
 ):
     """Get all questions with answers for a given graph"""
+    driver = None
     try:
-        # First verify the graph exists
+        # First verify the graph exists - use same method as showGraph for consistency
         driver = get_driver()
         with driver.session() as session:
+            # Use a more robust check that matches showGraph's approach
             result = session.run("""
-                MATCH (n)
-                WHERE n.graphId = $graph_id
+                MATCH (n) 
+                WHERE n.graphId = $graph_id 
                 RETURN count(n) as node_count
             """, {"graph_id": graph_id})
             record = result.single()
             if not record or record["node_count"] == 0:
-                logger.error(f"Graph {graph_id} not found")
+                logger.error(f"Graph {graph_id} not found (0 nodes with this graphId)")
                 raise HTTPException(status_code=404, detail=f"Graph {graph_id} not found")
 
             logger.info(f"Found graph {graph_id} with {record['node_count']} nodes")
 
-            # Fetch user progress if user_id is provided
-            progress = {}
-            if user_id:
-                logger.info(f"Fetching progress for user {user_id}")
-                progress = get_user_progress(user_id, graph_id)
+        # Close the driver before generating questions (they create their own connections)
+        if driver:
+            driver.close()
+            driver = None
 
-            # Generate questions
-            if use_langchain:
-                logger.info(f"Using LangChain to generate questions for graph {graph_id}")
-                questions = generate_langchain_questions(graph_id, progress_dict=progress)
-            else:
-                logger.info(f"Using legacy method to generate questions for graph {graph_id}")
-                questions = generate_questions_with_answers(graph_id)
+        # Fetch user progress if user_id is provided (this creates its own driver)
+        progress = {}
+        if user_id:
+            logger.info(f"Fetching progress for user {user_id}")
+            progress = get_user_progress(user_id, graph_id)
 
-            if not questions:
-                logger.warning(f"No questions generated for graph {graph_id}")
-                return {"questions": [], "warning": "No questions could be generated"}
+        # Generate questions (these functions handle their own driver connections)
+        if use_langchain:
+            logger.info(f"Using LangChain to generate questions for graph {graph_id}")
+            questions = generate_langchain_questions(graph_id, progress_dict=progress)
+        else:
+            logger.info(f"Using legacy method to generate questions for graph {graph_id}")
+            questions = generate_questions_with_answers(graph_id)
 
-            logger.info(f"Successfully generated {len(questions)} questions")
-            return {"questions": questions}
+        if not questions:
+            logger.warning(f"No questions generated for graph {graph_id}")
+            return {"questions": [], "warning": "No questions could be generated"}
+
+        logger.info(f"Successfully generated {len(questions)} questions")
+        return {"questions": questions}
 
     except HTTPException as he:
         raise he
@@ -316,8 +323,12 @@ def get_questions(
         logger.exception("Full traceback:")
         raise HTTPException(status_code=500, detail=f"Failed to generate questions: {str(e)}")
     finally:
-        if 'driver' in locals():
-            driver.close()
+        # Only close if we still have a driver (not closed earlier)
+        if driver:
+            try:
+                driver.close()
+            except Exception as e:
+                logger.warning(f"Error closing driver: {str(e)}")
 
 @app.get("/list-graphs")
 async def list_graphs():
