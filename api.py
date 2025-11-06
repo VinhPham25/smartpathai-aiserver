@@ -1,16 +1,21 @@
-from fastapi import FastAPI, UploadFile, HTTPException, Query
+from fastapi import FastAPI, UploadFile, HTTPException, Query, Body
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
+from typing import Dict, Optional
 import shutil
 import os
 import uuid
+import time
 from neo4j import GraphDatabase
 from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
-from helpers import chat_generate_cypher, chat_generate_conversation_response, generate_questions, generate_questions_with_answers, remove_code_block_markers, showGraph, get_driver
+from helpers import (chat_generate_cypher, chat_generate_conversation_response, generate_questions, 
+                  generate_questions_with_answers, generate_langchain_questions, remove_code_block_markers, 
+                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
+from pydantic import BaseModel
 
 # Load environment variables
 load_dotenv(".env")
@@ -260,24 +265,59 @@ async def get_questions(graph_id: str = Query(..., description="The unique ident
         logger.error(f"Error generating questions: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/generate-questions-with-answers")
-async def get_questions_with_answers(graph_id: str = Query(..., description="The unique identifier of the graph to generate questions and answers from")):
+@app.post("/questions/{graph_id}")
+def get_questions(
+    graph_id: str,
+    user_id: str = Query(None, description="Optional user ID to tailor questions to their progress."),
+    use_langchain: bool = True,
+):
+    """Get all questions with answers for a given graph"""
     try:
-        # Generate questions with answers (function handles its own connection)
-        qa_pairs = generate_questions_with_answers(graph_id)
+        # First verify the graph exists
+        driver = get_driver()
+        with driver.session() as session:
+            result = session.run("""
+                MATCH (n)
+                WHERE n.graphId = $graph_id
+                RETURN count(n) as node_count
+            """, {"graph_id": graph_id})
+            record = result.single()
+            if not record or record["node_count"] == 0:
+                logger.error(f"Graph {graph_id} not found")
+                raise HTTPException(status_code=404, detail=f"Graph {graph_id} not found")
 
-        # Format the response
-        formatted_qa = [{"question": q, "answer": a} for q, a in qa_pairs]
+            logger.info(f"Found graph {graph_id} with {record['node_count']} nodes")
 
-        return JSONResponse({
-            "status": "success",
-            "qa_pairs": formatted_qa,
-            "graph_id": graph_id
-        })
+            # Fetch user progress if user_id is provided
+            progress = {}
+            if user_id:
+                logger.info(f"Fetching progress for user {user_id}")
+                progress = get_user_progress(user_id, graph_id)
 
+            # Generate questions
+            if use_langchain:
+                logger.info(f"Using LangChain to generate questions for graph {graph_id}")
+                questions = generate_langchain_questions(graph_id, progress_dict=progress)
+            else:
+                logger.info(f"Using legacy method to generate questions for graph {graph_id}")
+                questions = generate_questions_with_answers(graph_id)
+
+            if not questions:
+                logger.warning(f"No questions generated for graph {graph_id}")
+                return {"questions": [], "warning": "No questions could be generated"}
+
+            logger.info(f"Successfully generated {len(questions)} questions")
+            return {"questions": questions}
+
+    except HTTPException as he:
+        raise he
     except Exception as e:
-        logger.error(f"Error generating questions with answers: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error generating questions for graph {graph_id}: {str(e)}")
+        logger.exception("Full traceback:")
+        raise HTTPException(status_code=500, detail=f"Failed to generate questions: {str(e)}")
+    finally:
+        if 'driver' in locals():
+            driver.close()
 
 @app.get("/list-graphs")
 async def list_graphs():
@@ -345,6 +385,35 @@ async def delete_graph(graph_id: str = Query(..., description="The unique identi
         
     except Exception as e:
         logger.error(f"Error deleting graph: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+class VerifyAnswerRequest(BaseModel):
+    userId: str
+    conceptId: str
+    isRetry: bool
+    question: str
+    userAnswer: str
+    correctAnswer: str
+
+@app.post("/verify-answer")
+async def verify_answer(request: VerifyAnswerRequest):
+    try:
+        # This will be implemented in the next steps
+        is_correct, feedback, follow_up_question = await verify_user_answer(
+            request.question, request.userAnswer, request.correctAnswer
+        )
+
+        # Update confidence score
+        await update_confidence_score(request.userId, request.conceptId, is_correct, request.isRetry)
+
+        return JSONResponse({
+            "status": "success",
+            "isCorrect": is_correct,
+            "feedback": feedback,
+            "followUpQuestion": follow_up_question
+        })
+    except Exception as e:
+        logger.error(f"Error verifying answer: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/")

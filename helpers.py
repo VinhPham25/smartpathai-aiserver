@@ -1,16 +1,22 @@
 import random
 import os
+import json
 import openai
 import logging
-from typing import Dict, List, Union, Tuple
+from typing import Dict, List, Union, Tuple, Optional
+from uuid import uuid4
 from neo4j import GraphDatabase
 from dotenv import load_dotenv
+from langchain.prompts import ChatPromptTemplate
+from langchain_openai import ChatOpenAI
 
 from Neo4jHandler import Neo4jHandler
 
 load_dotenv(".env")
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
 def update_schema(cypher_query, global_schema):
     """ Extracts node labels and relationship types from a Cypher query to update the schema. """
     # Extract node labels
@@ -20,6 +26,7 @@ def update_schema(cypher_query, global_schema):
     # Extract relationships
     rel_types = {rel.strip("[]") for rel in cypher_query.split() if rel.startswith("[") and ":" in rel}
     global_schema["relationships"].update(rel_types)
+
 
 def get_schema_summary(global_schema):
     """ Generates a summary of the discovered schema to provide to GPT. """
@@ -32,11 +39,12 @@ def get_schema_summary(global_schema):
     - Relationships: {relationships}
     """
 
+
 def chat_generate_cypher(text, global_schema, graph_id):
     api_key = os.getenv('OPENAI_API_KEY')
     if not api_key:
         raise ValueError("OpenAI API key not found in environment variables")
-        
+
     openai.api_key = api_key
     schema_summary = get_schema_summary(global_schema)
 
@@ -55,6 +63,7 @@ def chat_generate_cypher(text, global_schema, graph_id):
 
     Use these standardized property names for each node type:
       - For Topic and Subtopic nodes: use 'name' property for the concept name and include a 'confidence' property initially set to 0.5
+      - For Topic nodes: must also include 'topicID' property set to apoc.create.uuid()
       - For Definition nodes: use 'text' property for the explanation text
       - For Example nodes: use 'text' property for the example text
       - For Source nodes: use 'text' property for the reference text
@@ -69,6 +78,9 @@ def chat_generate_cypher(text, global_schema, graph_id):
     
     IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.
     This is critical for separating different graphs in the database.
+
+    IMPORTANT: For each Topic node, you MUST include 'topicID: apoc.create.uuid()' as a property.
+    Example: CREATE (t:Topic {{name: "Machine Learning", graphId: "{graph_id}", topicID: apoc.create.uuid(), confidence: 0.5}})
 
     Output: Output only the raw Cypher query and make sure to have the metadata in each node based on the given text as flat text properties. 
     
@@ -85,7 +97,6 @@ def chat_generate_cypher(text, global_schema, graph_id):
 
     Text: {text}
     """
-
     try:
         response = openai.chat.completions.create(
             model="gpt-4o-mini",
@@ -167,7 +178,7 @@ def remove_code_block_markers(text, language='cypher'):
 def showGraph(graph_id):
     driver = get_driver()
     session = driver.session()
-    
+
     try:
         # First, get all nodes with their properties for the specific graph_id
         nodes_result = session.run("""
@@ -175,10 +186,10 @@ def showGraph(graph_id):
             WHERE n.graphId = $graph_id 
             RETURN n, elementId(n) as id
         """, {"graph_id": graph_id})
-        
+
         nodes = []
         node_id_map = {}  # To keep track of node IDs for relationships
-        
+
         for record in nodes_result:
             node = record['n']
             node_id = record['id']
@@ -189,7 +200,7 @@ def showGraph(graph_id):
             }
             nodes.append(node_data)
             node_id_map[node_id] = len(nodes) - 1  # Store index for relationship mapping
-        
+
         # Then get all relationships for the specific graph_id
         rel_result = session.run("""
             MATCH (source)-[r]->(target)
@@ -197,7 +208,7 @@ def showGraph(graph_id):
             RETURN elementId(source) as source_id, elementId(target) as target_id, 
                    type(r) as type, properties(r) as properties
         """, {"graph_id": graph_id})
-        
+
         relationships = []
         for record in rel_result:
             rel_data = {
@@ -207,16 +218,16 @@ def showGraph(graph_id):
                 'properties': record['properties']
             }
             relationships.append(rel_data)
-        
+
         return {
             'nodes': nodes,
             'relationships': relationships
         }
-        
+
     except Exception as e:
         logger.error(f"Error fetching graph data: {str(e)}")
         raise
-    
+
     finally:
         session.close()
         driver.close()
@@ -230,12 +241,65 @@ def get_driver():
         auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"])
     )
 
+
+async def verify_user_answer(question: str, user_answer: str, correct_answer: str) -> Tuple[bool, str, Optional[str]]:
+    """
+    Verifies a user's answer using OpenAI's GPT model, providing a score, feedback, and a potential follow-up question.
+    """
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+
+    from openai import AsyncOpenAI
+    client = AsyncOpenAI(api_key=api_key)
+
+    prompt = f"""
+    You are an AI grader. Your task is to evaluate a user's answer to a question based on a provided correct answer.
+    Provide a score from 0 to 100, where 100 is perfectly correct.
+    Also, provide constructive feedback for the user.
+    If the score is below 70, generate a follow-up question to help the user better understand the concept.
+
+    The response MUST be in this exact JSON format:
+    {{
+        "score": <score_integer>,
+        "feedback": "...",
+        "followUpQuestion": "..."
+    }}
+
+    Question: {question}
+    Correct Answer: {correct_answer}
+    User's Answer: {user_answer}
+    """
+
+    try:
+        completion = await client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_object"},
+        )
+
+        response_content = completion.choices[0].message.content
+        if not response_content:
+            raise ValueError("No content in OpenAI response")
+
+        result = json.loads(response_content)
+        is_correct = result.get("score", 0) >= 70
+        feedback = result.get("feedback", "No feedback provided.")
+        follow_up_question = result.get("followUpQuestion") if not is_correct else None
+
+        return is_correct, feedback, follow_up_question
+
+    except Exception as e:
+        logger.error(f"Error verifying answer with OpenAI: {str(e)}")
+        raise
+
 # Define known relationship types and corresponding question templates
 RELATION_QUESTIONS = {
     "HAS_DEFINITION": lambda t, d: f"What is {t}?",
     "HAS_EXAMPLE": lambda t, e: f"Can you give an example of {t}?",
     "HAS_SUBTOPIC": lambda t, st: f"What are the subtopics of {t}? (e.g., {st})"
 }
+
 
 # Generate a random question based on a specific relationship type
 def get_random_question(session, existing_questions, graph_id):
@@ -279,6 +343,7 @@ def get_random_question(session, existing_questions, graph_id):
 
     return None
 
+
 # Generate 5 unique natural language questions from the graph
 def generate_questions(graph_id):
     driver = get_driver()
@@ -295,6 +360,7 @@ def generate_questions(graph_id):
             return list(unique_questions)
     finally:
         driver.close()
+
 
 # Run and print the generated questions
 # Removed immediate function call that would fail without graph_id
@@ -340,6 +406,7 @@ def get_random_question_with_answer(session, existing_questions, graph_id):
 
     return None
 
+
 def generate_questions_with_answers(graph_id):
     driver = get_driver()
     try:
@@ -356,6 +423,441 @@ def generate_questions_with_answers(graph_id):
         driver.close()
 
 
+def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
+    """
+    Fetches a user's confidence scores for all topics in a given graph.
+    """
+    if not user_id:
+        return {}
+
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            result = session.run("""
+                MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(t:Topic)
+                WHERE t.graphId = $graph_id
+                RETURN t.topicID as topicId, r.confidenceScore as score
+            """, {"user_id": user_id, "graph_id": graph_id})
+
+            progress_dict = {record["topicId"]: record["score"] for record in result}
+            logger.info(f"Fetched progress for user {user_id} on graph {graph_id}: {len(progress_dict)} topics found.")
+            return progress_dict
+    except Exception as e:
+        logger.error(f"Error fetching user progress: {str(e)}")
+        return {}
+    finally:
+        driver.close()
 
 
-#Next Step: trying seeing if you can make a node larger by scanning through the cypher query and changing nodes that have at least X amount of relationships
+async def update_confidence_score(user_id: str, concept_id: str, is_correct: bool, is_retry: bool):
+    """
+    Updates the confidence score for a user on a specific concept.
+    """
+    if not user_id or not concept_id:
+        logger.warning("Skipping confidence score update: missing user_id or concept_id.")
+        return
+
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            # Find the current progress or create a new one
+            result = session.run("""
+                MERGE (u:User {id: $user_id})
+                MERGE (t:Topic {topicID: $concept_id})
+                MERGE (u)-[r:HAS_PROGRESS]->(t)
+                ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
+                ON MATCH SET r.updatedAt = timestamp()
+                RETURN r.confidenceScore as score
+            """, {"user_id": user_id, "concept_id": concept_id})
+
+            current_score = result.single()["score"]
+
+            # Update score
+            if is_correct:
+                current_score += 0.1 if not is_retry else 0.05
+            else:
+                current_score -= 0.1
+
+            # Clamp score between 0 and 1
+            new_score = max(0, min(1, current_score))
+
+            # Save the new score
+            session.run("""
+                MATCH (:User {id: $user_id})-[r:HAS_PROGRESS]->(:Topic {topicID: $concept_id})
+                SET r.confidenceScore = $new_score
+            """, {"user_id": user_id, "concept_id": concept_id, "new_score": new_score})
+
+            logger.info(f"Updated confidence for user {user_id} on concept {concept_id} to {new_score}")
+
+    except Exception as e:
+        logger.error(f"Error updating confidence score: {str(e)}")
+        raise
+    finally:
+        driver.close()
+
+
+def get_single_topic_context(session, graph_id: str, used_topics: set, confidence_dict: Dict[str, float] = None) -> dict:
+    """
+    Fetch a single rich topic with all its context and confidence score.
+    Prioritizes topics with low confidence scores (< 0.5) if confidence_dict is provided.
+    """
+    # Query to get all available topics with their properties
+    query = """
+        MATCH (t:Topic)
+        WHERE t.graphId = $graph_id
+        AND NOT t.name IN $used_topics
+        OPTIONAL MATCH (t)-[:HAS_DEFINITION]->(d:Definition)
+        WHERE d.graphId = $graph_id
+        WITH t, collect(DISTINCT d.text) as definitions
+        OPTIONAL MATCH (t)-[:HAS_EXAMPLE]->(e:Example)
+        WHERE e.graphId = $graph_id
+        WITH t, definitions, collect(DISTINCT e.text) as examples
+        OPTIONAL MATCH (t)-[:HAS_SUBTOPIC]->(s:Subtopic)
+        WHERE s.graphId = $graph_id
+        WITH t, definitions, examples, collect(DISTINCT s.name) as subtopics
+        RETURN {
+            topic: t.name,
+            topicID: t.topicID,
+            definitions: definitions,
+            examples: examples,
+            subtopics: subtopics,
+            exposure_count: COALESCE(t.exposure_count, 0)
+        } as topicInfo
+    """
+
+    result = session.run(query, {"graph_id": graph_id, "used_topics": list(used_topics)})
+    topics = list(result)
+
+    if not topics:
+        return None
+
+    # If we have confidence data, prioritize low-confidence topics
+    if confidence_dict:
+        # Separate topics into low confidence (< 0.5) and others
+        low_confidence_topics = []
+        other_topics = []
+
+        for record in topics:
+            info = record["topicInfo"]
+            topic_id = info["topicID"]
+            confidence = confidence_dict.get(topic_id, 0.5)  # Default to 0.0 for new topics
+
+            if confidence <= 0.5:
+                low_confidence_topics.append((record, confidence))
+            else:
+                other_topics.append((record, confidence))
+
+        # 80% chance to pick from low confidence topics if available
+        if low_confidence_topics and random.random() < 0.8:
+            # Pick from low confidence topics, weighted by how low the confidence is
+            # Lower confidence = higher priority
+            weights = [1.0 - conf for _, conf in low_confidence_topics]
+            selected_record = random.choices([rec for rec, _ in low_confidence_topics], weights=weights, k=1)[0]
+        elif other_topics:
+            # Pick randomly from other topics
+            selected_record = random.choice([rec for rec, _ in other_topics])
+        elif low_confidence_topics:
+            # Fallback to low confidence if no other topics
+            selected_record = random.choice([rec for rec, _ in low_confidence_topics])
+        else:
+            return None
+    else:
+        # No confidence data, pick randomly with richness scoring
+        topics_with_richness = []
+        for record in topics:
+            info = record["topicInfo"]
+            richness = len(info["definitions"]) + len(info["examples"]) + len(info["subtopics"])
+            topics_with_richness.append((record, richness))
+
+        # Sort by richness and add some randomness
+        topics_with_richness.sort(key=lambda x: x[1], reverse=True)
+        # Pick from top 50% with randomness
+        top_half = max(1, len(topics_with_richness) // 2)
+        selected_record = random.choice(topics_with_richness[:top_half])[0]
+
+    info = selected_record["topicInfo"]
+
+    # Get confidence score for this topic
+    topic_id = info["topicID"]
+    confidence = confidence_dict.get(topic_id, 0.5) if confidence_dict else 0.5
+
+    # Format the context
+    section = [f"Topic: {info['topic']}"]
+
+    if info["definitions"]:
+        section.append("Definitions:")
+        section.extend(f"- {d}" for d in info["definitions"])
+
+    if info["examples"]:
+        section.append("Examples:")
+        section.extend(f"- {e}" for e in info["examples"])
+
+    if info["subtopics"]:
+        section.append("Subtopics:")
+        section.extend(f"- {s}" for s in info["subtopics"])
+
+    return {
+        "topic_name": info["topic"],
+        "topic_id": info["topicID"],
+        "context": "\n".join(section) if any([info["definitions"], info["examples"], info["subtopics"]]) else None,
+        "exposure_count": info["exposure_count"],
+        "confidence_score": confidence
+    }
+
+
+def select_question_type_by_confidence(confidence_score: float) -> Tuple[str, str]:
+    """
+    Select question type and difficulty based on confidence score:
+    - Low confidence (0.0 - 0.4): True/False or basic MCQ
+    - Medium confidence (0.4 - 0.7): More complex MCQ
+    - High confidence (0.7 - 1.0): Complex MCQ
+
+    Returns:
+        Tuple of (question_type, difficulty_level)
+    """
+    if confidence_score < 0.4:
+        # Low confidence: mostly TF (70%) or basic MCQ (30%)
+        if random.random() < 0.7:
+            return ("tf", "basic")
+        else:
+            return ("mcq", "basic")
+    elif confidence_score < 0.7:
+        # Medium confidence: complex MCQ
+        return ("mcq", "medium")
+    else:
+        # High confidence: complex MCQ
+        return ("mcq", "complex")
+
+
+def update_topic_exposure(session, graph_id: str, topic_name: str):
+    """Increment exposure count for a topic"""
+    query = """
+        MATCH (t:Topic {name: $topic_name, graphId: $graph_id})
+        SET t.exposure_count = COALESCE(t.exposure_count, 0) + 1
+        RETURN t.exposure_count as new_count
+    """
+    result = session.run(query, {"topic_name": topic_name, "graph_id": graph_id})
+    record = result.single()
+    if record:
+        logger.info(f"Updated exposure count for '{topic_name}' to {record['new_count']}")
+
+
+def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress_dict: Dict = None) -> List[dict]:
+    """
+    Generate mixed questions using LangChain with confidence-based topic selection and difficulty.
+
+    Args:
+        graph_id: The graph to generate questions from
+        num_questions: Number of questions to generate
+        progress_dict: Dict mapping topicID to confidence score (0.0-1.0)
+    """
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            llm = ChatOpenAI(temperature=0.7, model="gpt-4o-mini")
+            used_topics = set()
+            questions = []
+            attempts = 0
+            max_attempts = num_questions * 2  # Allow some extra attempts in case of failures
+
+            # Convert progress_dict keys from conceptId to topicID if needed
+            # Assuming progress_dict already uses topicID as keys
+            confidence_dict = progress_dict if progress_dict else {}
+
+            logger.info(f"Starting question generation with confidence data for {len(confidence_dict)} topics")
+
+            # Get all available topics first
+            topic_result = session.run("""
+                MATCH (t:Topic)
+                WHERE t.graphId = $graph_id
+                RETURN t.name as topic
+            """, {"graph_id": graph_id})
+            available_topics = [record["topic"] for record in topic_result]
+
+            if not available_topics:
+                logger.warning("No topics found in graph")
+                return []
+
+            while len(questions) < num_questions and attempts < max_attempts:
+                attempts += 1
+
+                # Reset used_topics if we've used all topics but still need questions
+                if len(used_topics) == len(available_topics):
+                    logger.info("Resetting used topics to generate more questions")
+                    used_topics.clear()
+
+                # Get topic with confidence-based prioritization
+                topic_data = get_single_topic_context(session, graph_id, used_topics, confidence_dict)
+                if not topic_data or not topic_data["context"]:
+                    logger.info("Skipping iteration due to no topic data")
+                    continue  # Try again with a fresh topic
+                used_topics.add(topic_data["topic_name"])
+
+                # Select question type and difficulty based on confidence score
+                question_type, difficulty = select_question_type_by_confidence(topic_data["confidence_score"])
+
+                logger.info(f"Topic: {topic_data['topic_name']}, Confidence: {topic_data['confidence_score']:.2f}, Type: {question_type}, Difficulty: {difficulty}")
+
+                # Update exposure count after selecting this topic
+                update_topic_exposure(session, graph_id, topic_data["topic_name"])
+
+                if question_type == "mcq":
+                    if difficulty == "basic":
+                        template = """Generate ONE BASIC multiple choice question based on this academic content.
+
+                                    Content:
+                                    {context}
+
+                                    Difficulty: BASIC - Test recall and basic understanding
+                                    Requirements:
+                                    - Exactly 4 options labeled A) B) C) D)
+                                    - Focus on definitions, key terms, or straightforward concepts
+                                    - One clearly correct answer
+                                    - Distractors should be clearly wrong to someone who understood the material
+                                    - Options similar in length and style
+                                    - One-sentence explanation of the correct answer
+                                    - Keep academic tone
+
+                                    Return the question in this exact JSON format (no other text):
+                                    {{
+                                        "type": "mcq",
+                                        "question": "question text",
+                                        "correct_answer": "A/B/C/D",
+                                        "explanation": "one sentence explanation",
+                                        "options": ["A) ...", "B) ...", "C) ...", "D) ..."]
+                                    }}
+                                    """
+                    elif difficulty == "medium":
+                        template = """Generate ONE MEDIUM difficulty multiple choice question based on this academic content.
+
+                                    Content:
+                                    {context}
+
+                                    Difficulty: MEDIUM - Test application and comprehension
+                                    Requirements:
+                                    - Exactly 4 options labeled A) B) C) D)
+                                    - Require applying concepts or analyzing relationships
+                                    - One clearly correct answer
+                                    - Plausible but incorrect distractors that test deeper understanding
+                                    - Options similar in length and style
+                                    - One-sentence explanation of the correct answer
+                                    - Keep academic tone
+
+                                    Return the question in this exact JSON format (no other text):
+                                    {{
+                                        "type": "mcq",
+                                        "question": "question text",
+                                        "correct_answer": "A/B/C/D",
+                                        "explanation": "one sentence explanation",
+                                        "options": ["A) ...", "B) ...", "C) ...", "D) ..."]
+                                    }}
+                                    """
+                    else:  # complex
+                        template = """Generate ONE COMPLEX multiple choice question based on this academic content.
+
+                                    Content:
+                                    {context}
+
+                                    Difficulty: COMPLEX - Test synthesis, evaluation, and mastery
+                                    Requirements:
+                                    - Exactly 4 options labeled A) B) C) D)
+                                    - Require synthesizing multiple concepts or evaluating scenarios
+                                    - Test edge cases, exceptions, or nuanced understanding
+                                    - One clearly correct answer
+                                    - Very plausible distractors that might seem correct without deep knowledge
+                                    - Options similar in length and style
+                                    - One-sentence explanation of the correct answer
+                                    - Keep academic tone
+
+                                    Return the question in this exact JSON format (no other text):
+                                    {{
+                                        "type": "mcq",
+                                        "question": "question text",
+                                        "correct_answer": "A/B/C/D",
+                                        "explanation": "one sentence explanation",
+                                        "options": ["A) ...", "B) ...", "C) ...", "D) ..."]
+                                    }}
+                                    """
+                else:  # tf
+                    template = """Generate ONE true/false question based on this academic content.
+
+                                Content:
+                                {context}
+
+                                Difficulty: BASIC - Test fundamental understanding
+                                Requirements:
+                                - Clear, unambiguous statement
+                                - Target specific concepts from the content
+                                - Test basic recall and comprehension
+                                - One-sentence explanation of the correct answer
+                                - Keep academic tone
+
+                                Return the question in this exact JSON format (no other text):
+                                {{
+                                    "type": "tf",
+                                    "question": "statement to evaluate",
+                                    "correct_answer": "T or F",
+                                    "explanation": "one sentence explanation",
+                                    "options": []
+                                }}
+                                """
+                prompt = ChatPromptTemplate.from_template(template)
+                messages = prompt.format_messages(context=topic_data["context"])
+                try:
+                    response = llm.invoke(messages)
+                    # Get and clean up the response text
+                    response_text = response.content.strip()
+                    if response_text.startswith('```json'):
+                        response_text = response_text[7:]
+                    if response_text.endswith('```'):
+                        response_text = response_text[:-3]
+                    response_text = response_text.strip()
+
+                    logger.info(f"Generated {question_type} question for topic: {topic_data['topic_name']}")
+
+                    # Parse JSON
+                    q = json.loads(response_text)
+
+                    # Add ID
+                    q["id"] = str(uuid4())
+
+                    # Format question text
+                    question_text = q["question"]
+                    if q["type"] == "tf":
+                        question_text = f"True or False: {question_text}"
+                    elif q["type"] == "mcq":
+                        if not q.get("options"):
+                            q["options"] = [
+                                "A) Missing option",
+                                "B) Missing option",
+                                "C) Missing option",
+                                "D) Missing option"
+                            ]
+                        question_text = question_text + "\n" + "\n".join(q["options"])
+
+                    questions.append({
+                        "kind": "question",
+                        "format": q["type"],
+                        "id": q["id"],
+                        "text": question_text,
+                        "correct_answer": q["correct_answer"],
+                        "explanation": q["explanation"],
+                        "topic_id": topic_data["topic_id"],
+                        "difficulty": difficulty
+                    })
+
+                except json.JSONDecodeError as e:
+                    logger.error(f"Failed to parse JSON after {len(questions)} questions: {str(e)}")
+                    logger.error(f"Raw response: {response_text}")
+                    continue
+                except Exception as e:
+                    logger.error(f"Error generating question after {len(questions)} questions: {str(e)}")
+                    continue
+
+            return questions
+
+    except Exception as e:
+        logger.error(f"Error in generate_langchain_questions: {str(e)}")
+        raise
+    finally:
+        driver.close()
