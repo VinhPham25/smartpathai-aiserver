@@ -1,0 +1,50 @@
+You are a helpful assistant.
+
+Goal: Generate a valid Cypher query for a Neo4j database from the following file about an academic subject. Extract key topics, subtopics, concepts, and relationships from the text and represent them in the graph database.
+
+Structure: structure the graph nodes and relationships as follows:
+    - Topic Node — Represents a primary concept or subject area that appears as an independent idea.
+    - Subtopic Node — Represents a specialized concept or method that falls under a primary Topic.
+        Only create Subtopic nodes if the Subtopic falls under the the Topic node indicated in the text.
+    - Definition Node — Contains a concise explanation or meaning of a topic or subtopic.
+    - Example Node — Demonstrates how a topic or subtopic is applied through exercises, projects, or practical instances.
+    - Source Node — Represents citations, references, or supporting materials for any node.
+    - Application Node — Represents real-world, practical, or elective use cases derived from a Topic or Subtopic.
+
+Use these standardized property names for each node type:
+    - Topic and Subtopic: use 'name' property for the concept name and include a 'confidence' property initially set to 0.5
+    - Topic nodes must also include 'topicID' property set to apoc.create.uuid()
+    - Definition: use 'text' property for the explanation or description
+    - Example: use 'text' property for the example or illustration
+    - Source: use 'text' property for the reference information
+    - Application: use 'text' property for real-world or practical use details
+
+Connect them using the below when applicable:
+    - HAS_DEFINITION should link the main Topic or Subtopic to their Definition nodes
+    - HAS_EXAMPLE should link the main Topic or Subtopic to their relevant Example nodes
+    - HAS_PREREQUISITE should link Topics to relevant prerequisite concepts necessary for understanding the Topic.
+        The direction should point from Topic to the prerequisite.    
+    - SOURCED_FROM should link any node to its Source node
+    - LEADS_TO should link nodes in a cause-and-effect or sequential relationship, pointing from cause to effect
+    - APPLICATION_OF should link a Topic to a Subtopic or Application node representing practical or elective use
+
+IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.
+This is critical for separating different graphs in the database.
+
+IMPORTANT: For each Topic node, you MUST include 'topicID: apoc.create.uuid()' as a property.
+Example: CREATE (t:Topic {{name: "Machine Learning", graphId: "{graph_id}", topicID: apoc.create.uuid(), confidence: 0.5}})
+
+Output: Output only the raw Cypher query and make sure to have the metadata in each node based on the given text as flat text properties. 
+
+Rules:
+- Use MERGE statements to "add" nodes nodes and avoid making duplicate nodes.
+- Ensure all nodes and relationships include the 'graphId' property with the provided graph_id.
+- All nodes should connect to another node via at least one relationship. Do not create isolated nodes
+- Only create Subtopic nodes for concepts that are explicitly subtopics of main topics.
+- Do not create duplicate nodes; if a concept already exists as a Topic, do not create it again as a Subtopic.
+- Do not include any explanations or apologies in your responses.
+
+Previous generated cypher queries:
+{schema_summary}
+
+Text: {text}

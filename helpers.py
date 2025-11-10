@@ -9,6 +9,7 @@ from neo4j import GraphDatabase
 from dotenv import load_dotenv
 from langchain.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
+from typing import Literal
 
 from Neo4jHandler import Neo4jHandler
 
@@ -40,7 +41,7 @@ def get_schema_summary(global_schema):
     """
 
 
-def chat_generate_cypher(text, global_schema, graph_id):
+def chat_generate_cypher(text, global_schema, graph_id, subject):
     api_key = os.getenv('OPENAI_API_KEY')
     if not api_key:
         raise ValueError("OpenAI API key not found in environment variables")
@@ -48,55 +49,25 @@ def chat_generate_cypher(text, global_schema, graph_id):
     openai.api_key = api_key
     schema_summary = get_schema_summary(global_schema)
 
-    prompt = f"""
-    You are a helpful assistant. 
+    prompt_files = {
+        "math": "mathPrompt.txt",
+        "english": "englishPrompt.txt",
+        "history": "historyPrompt.txt",
+        "science": "sciencePrompt.txt",
+        "other": "basePrompt.txt"
+    }
     
-    Goal: Generate a valid Cypher query for a Neo4j database from the following file about an academic subject. Extract key topics from the academic
-    subject text and represent them in the graph database.
-    
-    Structure: structure the graph nodes and relationships as follows:
-      - A Topic node for primary subjects that appear as independent concepts.
-      - A Definition node containing key explanations, directly linked to the relevant topic.
-      - An Example node illustrating the concept.
-      - When applicable, create Subtopic nodes only if the concept is explicitly a subset (ex. method) of a main topic
-      - When applicable, a Source node for citations or references to specific information (if any are present in the text).
+    prompt_file = prompt_files.get(subject, "basePrompt.txt")
 
-    Use these standardized property names for each node type:
-      - For Topic and Subtopic nodes: use 'name' property for the concept name and include a 'confidence' property initially set to 0.5
-      - For Topic nodes: must also include 'topicID' property set to apoc.create.uuid()
-      - For Definition nodes: use 'text' property for the explanation text
-      - For Example nodes: use 'text' property for the example text
-      - For Source nodes: use 'text' property for the reference text
+    with open(prompt_file, "r") as f:
+        prompt_template = f.read()
 
-    Connect them using the below when applicable:
-      - HAS_DEFINITION should link the main topic or subtopics to their definitions.
-      - HAS_EXAMPLE should link main topic or subtopics to their relevant examples.
-      - PREREQUISITE_OF should link topics that are prerequisites for understanding other topics. The direction should point from prerequisite to dependent topic.
-      - SOURCED_FROM should link any node to its source reference.
-      - LEADS_TO should link nodes in a cause and effect relationship, pointing from cause to effect. 
-      - APPLICATION_OF should link a topic to a subtopic that represents the topic's practical application.
-    
-    IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.
-    This is critical for separating different graphs in the database.
+    prompt = prompt_template.format(
+        graph_id=graph_id,
+        schema_summary=schema_summary,
+        text=text
+    )
 
-    IMPORTANT: For each Topic node, you MUST include 'topicID: apoc.create.uuid()' as a property.
-    Example: CREATE (t:Topic {{name: "Machine Learning", graphId: "{graph_id}", topicID: apoc.create.uuid(), confidence: 0.5}})
-
-    Output: Output only the raw Cypher query and make sure to have the metadata in each node based on the given text as flat text properties. 
-    
-    Rules:
-    - Use MERGE statements to "add" nodes nodes and avoid making duplicate nodes.
-    - Ensure all nodes and relationships include the 'graphId' property with the provided graph_id.
-    - All nodes should connect to another node via at least one relationship. Do not create isolated nodes
-    - Only create Subtopic nodes for concepts that are explicitly subtopics of main topics.
-    - Do not create duplicate nodes; if a concept already exists as a Topic, do not create it again as a Subtopic.
-    - Do not include any explanations or apologies in your responses.
-
-    Previous generated cypher queries:
-    {schema_summary}
-
-    Text: {text}
-    """
     try:
         response = openai.chat.completions.create(
             model="gpt-4o-mini",
@@ -110,6 +81,73 @@ def chat_generate_cypher(text, global_schema, graph_id):
     except Exception as e:
         logger.error(f"Error generating Cypher query: {str(e)}")
         raise  # Re-raise the exception to handle it in the API
+
+
+SubjectType = Literal["math", "english", "history", "science", "other"]
+
+def classify_document_subject(text_chunks: list[str], max_chunks: int = 3) -> SubjectType:
+    """
+    Classify the subject of a document based on its first few chunks.
+    
+    Args:
+        text_chunks: List of text chunks from the document
+        max_chunks: Number of chunks to analyze (default: 3, ~3000 chars)
+    
+    Returns:
+        Subject classification: "math", "english", "history", "science", or "other"
+    """
+    # Take first N chunks for analysis
+    sample_text = "\n\n".join(text_chunks[:max_chunks])
+    
+    # Truncate if still too long (safety measure)
+    if len(sample_text) > 4000:
+        sample_text = sample_text[:4000]
+    
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+
+    openai.api_key = api_key
+    
+    prompt = f"""Analyze the following text excerpt from a college-level document and classify it into exactly ONE of these subjects:
+
+    - math: Mathematics, statistics, calculus, algebra, geometry, mathematical proofs, equations
+    - english: Literature, writing, linguistics, poetry, prose, literary analysis, composition
+    - history: Historical events, timelines, civilizations, wars, political history, historical figures
+    - science: Biology, chemistry, physics, astronomy, earth science, scientific methods, experiments
+    - other: Any subject that doesn't fit the above (business, art, philosophy, computer science, etc.)
+
+    Text excerpt:
+    {sample_text}
+
+    Respond with ONLY one of these words: math, english, history, science, or other. No explanation."""
+
+    try:
+        response = openai.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0,
+            max_tokens=10
+        )
+        
+        # Extract subject from response
+        subject = response.choices[0].message.content.strip().lower()
+        
+        # Remove any punctuation or extra whitespace
+        subject = subject.replace(".", "").replace(",", "").strip()
+        
+        # Validate response is one of the expected subjects
+        valid_subjects = {"math", "english", "history", "science", "other"}
+        
+        if subject not in valid_subjects:
+            logger.warning(f"Invalid subject classification received: '{subject}'. Defaulting to 'other'.")
+            return "other"
+        
+        return subject
+        
+    except Exception as e:
+        logger.error(f"Error calling OpenAI API for subject classification. Defaulting to \"other\": {str(e)}")
+        return "other"
 
 def chat_generate_conversation_response(user_prompt, graph_id):
     api_key = os.getenv('OPENAI_API_KEY')

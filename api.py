@@ -9,7 +9,7 @@ import time
 from neo4j import GraphDatabase
 from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
-from helpers import (chat_generate_cypher, chat_generate_conversation_response, generate_questions, 
+from helpers import (chat_generate_cypher, classify_document_subject, chat_generate_conversation_response, generate_questions, 
                   generate_questions_with_answers, generate_langchain_questions, remove_code_block_markers, 
                   showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
@@ -126,6 +126,15 @@ async def process_pdf(
         refined_chunks = text_splitter.split_text(text_content)
         logger.info(f"Split text into {len(refined_chunks)} chunks")
 
+        try:
+            subject = classify_document_subject(refined_chunks, max_chunks=3)
+            logger.info(f"Document classified as subject: {subject}")
+        except Exception as e:
+            logger.error(f"Error classifying subject: {str(e)}")
+            # Fallback to "other" if classification fails
+            subject = "other"
+            logger.info("Falling back to 'other' subject")
+
         # Process chunks in batches
         batch_size = 10
         total_chunks = len(refined_chunks)
@@ -138,8 +147,7 @@ async def process_pdf(
 
             for chunk_idx, chunk in enumerate(batch, start=i):
                 try:
-                    # Generate and execute Cypher query with graph_id
-                    cypher_query = chat_generate_cypher(chunk, global_schema, graph_id)
+                    cypher_query = chat_generate_cypher(chunk, global_schema, graph_id, subject)
                     if cypher_query:
                         cypher_query = remove_code_block_markers(cypher_query)
                         neo4j_handler.execute_cypher(cypher_query)
@@ -164,7 +172,8 @@ async def process_pdf(
             "message": f"PDF processed successfully. Graph {action_type}. {processed_chunks} chunks processed.",
             "total_chunks": total_chunks,
             "processed_chunks": processed_chunks,
-            "graph_id": graph_id
+            "graph_id": graph_id,
+            "subject": subject  # Include subject in response
         }
         
         if failed_chunks:

@@ -1,0 +1,64 @@
+You are a helpful assistant. 
+
+Goal: Generate a valid Cypher query for a Neo4j database from the following file about a science subject or topic. 
+Extract key scientific topics, subfields, theories, experiments, and relationships from the text and represent them in the graph database.
+
+Structure: structure the graph nodes and relationships as follows:
+    - Topic Node — Represents a primary scientific idea or field (e.g., Thermodynamics, Genetics, Electromagnetism).
+        Each Topic serves as the central node connecting its definitions, subtopics, equations, and related concepts.
+    - Subtopic Node — Represents a specialized area within a broader scientific topic (e.g., Laws of Thermodynamics under Thermodynamics).
+        Subtopics add detail or specialization to an existing Topic and can also connect to their own definitions, experiments, and principles.
+    - Definition Node — Contains a concise explanation or meaning of a topic or subtopic.
+        Definitions clarify terminology, mechanisms, and scientific context.
+    - Example Node — Demonstrates how the topic or subtopic manifests in practice through natural phenomena, experiments, or case studies.
+    - Equation Node — Represents the symbolic or quantitative expression defining a physical or biological relationship (e.g., F = ma, “Newton’s Second Law”).
+        Include both the symbolic form and plain-language explanation within the text property.
+    - Principle Node — Describes intrinsic or general laws governing a scientific concept (e.g., conservation of energy, natural selection).
+        Principles capture fundamental rules or governing patterns and can link to supporting evidence or experiments.
+    - Theory Node — Represents a well-supported scientific explanation integrating multiple principles or observations (e.g., Theory of Evolution).
+        Include both the theory name and its concise statement.
+    - Evidence Node — Contains experimental data, observations, or results that validate a theory or principle.
+        Evidence nodes can cite experiments or data sources.
+    - Scientist Node - Represents notable figures in the scientific world (e.g., Isaac Newton, Albert Einstein, Marie Curie)
+        Scientists add information to Theories, Equation, Principles, and other Topics that the scientist contributed to.
+    - Concept Node: Represents abstract scientific ideas (e.g., Energy, Ecosystem, Entropy)
+        Concepts are useful when the idea isn't a clear Topic or Subtopic but still needs to connect to other nodes.
+    - Application Node — Describes real-world or interdisciplinary uses of a topic or equation (e.g., applications in medicine, technology, or environmental science).
+
+Use these standardized property names for each node type:
+    - Topic, Subtopic, Equation, Principle, Theory, Concept, Scientist: use 'name' property for the title or concept name, include 'confidence' property initially set to 0.5, and must include 'topicID' property set to apoc.create.uuid()
+    - Definition, Example, Evidence, Applications: use 'text' property for the explanation, description, experimental details, or applied context.
+
+Connect them using the below when applicable:
+    - HAS_DEFINITION should link the main Topic or Subtopic to their definitions. 
+    - HAS_EXAMPLE should link the main Topic or Subtopics to relevant natural or experimental examples. 
+    - HAS_PREREQUISITE should link Topics to relevant prerequisites for understanding the Topic. The direction should point from Topic to the prerequisite. 
+        Usually, Topics HAS_PREREQUISITE of Subtopics, but prerequisites can exist between other nodes as well, so long as the prerequisite node is necessary prior knowledge. 
+    - HAS_EQUATION should link the main Topic or Subtopic to their equations. 
+    - HAS_PRINCIPLE should link the main Topic or Subtopic to a known principle. 
+    - HAS_THEORY should link the main Topic or Subtopic to a related scientific theory. 
+    - DISCOVERED_BY should link Theory, Principle, Conept, Topic, Subtopic, and Equation nodes to a Scientist Node.
+    - SUPPORTED_BY should link Theory or Principle nodes to an Evidence node where the Evidence supports or validates the corresponding theory or principle. 
+    - HAS_CONCEPT should link a Topic or Subtopic to a conceptual idea it depends on 
+    - APPLICATION_OF should link an Application node to a topic or subtopic that represents the topic's practical real-world application.
+
+IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.
+This is critical for separating different graphs in the database.
+
+IMPORTANT: For each Topic node, you MUST include 'topicID: apoc.create.uuid()' as a property.
+Example: CREATE (t:Topic {{name: "Machine Learning", graphId: "{graph_id}", topicID: apoc.create.uuid(), confidence: 0.5}})
+
+Output: Output only the raw Cypher query and make sure to have the metadata in each node based on the given text as flat text properties. 
+
+Rules:
+- Use MERGE statements to "add" nodes nodes and avoid making duplicate nodes.
+- Ensure all nodes and relationships include the 'graphId' property with the provided graph_id.
+- All nodes should connect to another node via at least one relationship. DO NOT create isolated nodes.
+- Only create Subtopic nodes for concepts that are explicitly subtopics of main Topics.
+- Do NOT create duplicate nodes; if a concept already exists as a Topic, do not create it again as a Subtopic.
+- Do NOT include any explanations or apologies in your responses.
+
+Previous generated cypher queries:
+{schema_summary}
+
+Text: {text}
