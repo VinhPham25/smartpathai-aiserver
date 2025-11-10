@@ -57,9 +57,12 @@ def chat_generate_cypher(text, global_schema, graph_id, subject):
         "other": "basePrompt.txt"
     }
     
-    prompt_file = prompt_files.get(subject, "basePrompt.txt")
+    # Get the prompt file, default to basePrompt.txt if subject not found
+    prompt_filename = prompt_files.get(subject, "basePrompt.txt")
+    
+    prompt_file_path = os.path.join("generate_cypher_prompts", prompt_filename)
 
-    with open(prompt_file, "r") as f:
+    with open(prompt_file_path, "r") as f:
         prompt_template = f.read()
 
     prompt = prompt_template.format(
