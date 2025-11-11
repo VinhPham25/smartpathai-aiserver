@@ -642,13 +642,13 @@ def update_topic_exposure(session, graph_id: str, topic_name: str):
         logger.info(f"Updated exposure count for '{topic_name}' to {record['new_count']}")
 
 
-def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress_dict: Dict = None) -> List[dict]:
+def generate_langchain_questions(graph_id: str, length: int = 5, progress_dict: Dict = None) -> List[dict]:
     """
     Generate mixed questions using LangChain with confidence-based topic selection and difficulty.
 
     Args:
         graph_id: The graph to generate questions from
-        num_questions: Number of questions to generate
+        length: Number of questions to generate
         progress_dict: Dict mapping topicID to confidence score (0.0-1.0)
     """
     driver = get_driver()
@@ -658,7 +658,7 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
             used_topics = set()
             questions = []
             attempts = 0
-            max_attempts = num_questions * 2  # Allow some extra attempts in case of failures
+            max_attempts = length * 2  # Allow some extra attempts in case of failures
 
             # Convert progress_dict keys from conceptId to topicID if needed
             # Assuming progress_dict already uses topicID as keys
@@ -678,7 +678,7 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
                 logger.warning("No topics found in graph")
                 return []
 
-            while len(questions) < num_questions and attempts < max_attempts:
+            while len(questions) < length and attempts < max_attempts:
                 attempts += 1
 
                 # Reset used_topics if we've used all topics but still need questions

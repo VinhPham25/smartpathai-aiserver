@@ -1,7 +1,7 @@
 from fastapi import FastAPI, UploadFile, HTTPException, Query, Body
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
-from typing import Dict, Optional
+from typing import Dict, Optional, Literal
 import shutil
 import os
 import uuid
@@ -268,8 +268,9 @@ async def get_questions(graph_id: str = Query(..., description="The unique ident
 @app.post("/questions/{graph_id}")
 def get_questions(
     graph_id: str,
-    user_id: str = Query(None, description="Optional user ID to tailor questions to their progress."),
-    use_langchain: bool = True,
+    user_id: Optional[str] = Query(None, description="Optional user ID to tailor questions to their progress."),
+    length: int = Query(5, enum=[5, 10, 15], description="Number of questions to generate."),
+    use_langchain: bool = Query(True, description="Use LangChain-backed generator."),
 ):
     """Get all questions with answers for a given graph"""
     driver = None
@@ -304,7 +305,7 @@ def get_questions(
         # Generate questions (these functions handle their own driver connections)
         if use_langchain:
             logger.info(f"Using LangChain to generate questions for graph {graph_id}")
-            questions = generate_langchain_questions(graph_id, progress_dict=progress)
+            questions = generate_langchain_questions(graph_id, progress_dict=progress, length=length)
         else:
             logger.info(f"Using legacy method to generate questions for graph {graph_id}")
             questions = generate_questions_with_answers(graph_id)
