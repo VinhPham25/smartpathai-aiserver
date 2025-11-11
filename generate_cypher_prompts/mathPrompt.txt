@@ -22,8 +22,36 @@ Structure: structure the graph nodes and relationships as follows:
     - Application Node — Describes real-world or interdisciplinary uses of a topic or formula (e.g., applications in physics, engineering, or economics).
 
 Use these standardized property names for each node type:
-    - Topic, Subtopic, Formula, Property, Theorem: use 'name' property for the title or concept name, include 'confidence' property initially set to 0.5, and must include 'topicID' property set to apoc.create.uuid()
-    - Definition, Example, Proof, Applications: use 'text' property for the explanation, description, calculations, or other math
+    - Topic and Subtopic: 
+        - REQUIRED: 'name' property for the title or entity name
+        - REQUIRED: 'confidence' property initially set to 0.5
+        - REQUIRED: 'topicID' property set to apoc.create.uuid() (Topics only)
+    - Formula: 
+        - REQUIRED 'name' property to give the formula or equation 
+        - OPTIONAL: 'text' property to describe or explain the formula more
+    - Property: 
+        - REQUIRED: 'name' property to give the name of a mathematical property 
+        - OPTIONAL: 'text' property to explain how the property works
+    - Theorem: 
+        - REQUIRED: 'name' property for naming a mathematical theorem 
+        - OPTIONAL: 'text' property if needed to explain the theorem
+    - Concept: 
+        - REQUIRED: 'name' property for the name of an abstract idea that doesn't fit into Topics, Subtopics, Property, Theorem, Property, or Formula 
+        - OPTIONAL: 'text' property if needed to explain the Concept
+    - Example: 
+        - REQUIRED: 'text' property for showing an example problem of a Topic, Formula, Property, or Theorem
+    - Definition: 
+        - REQUIRED: 'text' property to give a meaning behind an idea
+    - Proof: 
+        - REQUIRED: 'text' property for the written proof of a theorem or idea
+    - Applications: 
+        - REQUIRED: 'text' property to describe certain applications of a Topic, Formula, Property, Theorem, or Concept
+
+    - NEVER create an ode without at least one displayable property ('name' or 'text')
+    - All 'name' properties should be between 1 and 6 words long
+    - All 'text' properties do not have a wor count limit
+    - For nodes that require 'name', you MUST include the 'name' property - it cannot be empty
+    - If a node type requires 'name', do NOT use only 'text' as a substitute
 
 Connect them using the below when applicable:
     - HAS_DEFINITION should link the main Topic or Subtopic to their definitions. 

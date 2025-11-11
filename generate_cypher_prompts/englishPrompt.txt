@@ -26,8 +26,40 @@ Structure: structure the graph nodes and relationships as follows:
         Genres connect with Works to group them into categories of literature.
 
 Use these standardized property names for each node type:
-    - Topic, Subtopic, Work, Author, LiteraryDevice, Theme, CriticalTheory, Genre: use 'name' property for the title or concept name, include 'confidence' property initially set to 0.5, and must include 'topicID' property set to apoc.create.uuid()
-    - Definition, Example, Application: use 'text' property for the explanation, description, literary excerpt, or application context.
+    - Topic and Subtopic: 
+        - REQUIRED: 'name' property for the title or entity name
+        - REQUIRED: 'confidence' property initially set to 0.5
+        - REQUIRED: 'topicID' property set to apoc.create.uuid() (Topics only)
+    - Work: 
+        - REQUIRED: 'name' property to give the title of a literary work 
+        - OPTIONAL: 'text' property to describe or explain the work more
+    - Author: 
+        - REQUIRED: 'name' property to give the name of an author 
+        - OPTIONAL: 'text' property to explain the author more
+    - LiteraryDevice: 
+        - REQUIRED: 'name' property for naming a literary device
+        - OPTIONAL: 'text' property to explain the literary device and how it works
+    - Theme: 
+        - REQUIRED: 'name' property for the name of a literary theme 
+        - OPTIONAL: 'text' property to give more detail into aspects of that theme
+    - Critical Theory: 
+        - REQUIRED: 'name' property for labeling an entire framework or idea  
+        - OPTIONAL: 'text' property to explain that Critical Theory in detail
+    - Genre: 
+        - REQUIRED: 'name' property for labeling a general literary genre 
+        - OPTIONAL: 'text' property to explain common aspects of that Genre
+    - Definition: 
+        - REQUIRED: 'text' property to give a meaning behind an idea
+    - Example: 
+        - REQUIRED: 'text' property to describe an example of a Topic, Subptopic, Literary Device, Theme, Critical Theory, or Genre
+    - Applications: 
+        - REQUIRED: 'text' property to describe certain applications of a Topic, Formula, Property, Theorem, or Concept
+
+    - NEVER create an ode without at least one displayable property ('name' or 'text')
+    - All 'name' properties should be between 1 and 6 words long
+    - All 'text' properties do not have a wor count limit
+    - For nodes that require 'name', you MUST include the 'name' property - it cannot be empty
+    - If a node type requires 'name', do NOT use only 'text' as a substitute
 
 Connect them using the below when applicable:
     - HAS_DEFINITION should link the main Topic or Subtopic to their definitions.

@@ -28,6 +28,47 @@ def update_schema(cypher_query, global_schema):
     rel_types = {rel.strip("[]") for rel in cypher_query.split() if rel.startswith("[") and ":" in rel}
     global_schema["relationships"].update(rel_types)
 
+def store_graph_metadata(graph_id: str, subject: str):
+    """Store graph metadata including subject"""
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            # Use timestamp() instead of datetime() to avoid serialization issues
+            session.run("""
+                MERGE (m:GraphMetadata {graphId: $graph_id})
+                SET m.subject = $subject, m.updated_at = timestamp()
+            """, {"graph_id": graph_id, "subject": subject})
+            logger.info(f"Stored metadata for graph {graph_id}: subject={subject}")
+    except Exception as e:
+        logger.error(f"Error storing metadata for graph {graph_id}: {str(e)}")
+        raise
+    finally:
+        driver.close()
+
+def get_graph_subject(graph_id: str) -> str:
+    """Retrieve the subject for a given graph"""
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            result = session.run("""
+                MATCH (m:GraphMetadata {graphId: $graph_id})
+                RETURN m.subject as subject
+            """, {"graph_id": graph_id})
+            record = result.single()
+            if record and record["subject"]:
+                logger.info(f"Retrieved subject for graph {graph_id}: {record['subject']}")
+                return record["subject"]
+            # Fallback to 'default' if no metadata found
+            logger.warning(f"No subject metadata found for graph {graph_id}, using 'default'")
+            return "default"
+    except Exception as e:
+        logger.error(f"Error retrieving subject for graph {graph_id}: {str(e)}")
+        # Return default on error to avoid breaking the application
+        return "default"
+    finally:
+        driver.close()
+
+
 
 def get_schema_summary(global_schema):
     """ Generates a summary of the discovered schema to provide to GPT. """
@@ -147,7 +188,8 @@ def classify_document_subject(text_chunks: list[str], max_chunks: int = 3) -> Su
             return "other"
         
         return subject
-        
+        #return "other"
+
     except Exception as e:
         logger.error(f"Error calling OpenAI API for subject classification. Defaulting to \"other\": {str(e)}")
         return "other"

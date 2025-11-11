@@ -11,7 +11,7 @@ from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
 from helpers import (chat_generate_cypher, classify_document_subject, chat_generate_conversation_response, generate_questions, 
                   generate_questions_with_answers, generate_langchain_questions, remove_code_block_markers, 
-                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress)
+                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress, store_graph_metadata, get_graph_subject)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
@@ -131,9 +131,10 @@ async def process_pdf(
             logger.info(f"Document classified as subject: {subject}")
         except Exception as e:
             logger.error(f"Error classifying subject: {str(e)}")
-            # Fallback to "other" if classification fails
             subject = "other"
             logger.info("Falling back to 'other' subject")
+
+        store_graph_metadata(graph_id, subject)
 
         # Process chunks in batches
         batch_size = 10
@@ -251,14 +252,17 @@ async def generate_conversation_response(
 async def view_graph(graph_id: str = Query(..., description="The unique identifier of the graph to view")):
     try:
         graph = showGraph(graph_id)
+        subject = get_graph_subject(graph_id)
+        
         return JSONResponse({
             "status": "success",
             "graph": graph,
-            "graph_id": graph_id
+            "graph_id": graph_id,
+            "subject": subject  # Include subject in response
         })
     except Exception as e:
         logger.error(f"Error viewing graph: {e}")
-        raise HTTPException(status_code=500, detail=str(e)) 
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/generate-questions")
 async def get_questions(graph_id: str = Query(..., description="The unique identifier of the graph to generate questions from")):

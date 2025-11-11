@@ -12,7 +12,7 @@ Structure: structure the graph nodes and relationships as follows:
     - Application Node — Represents real-world, practical, or elective use cases derived from a Topic or Subtopic.
 
 Use these standardized property names for each node type:
-    - Topic and Subtopic: use 'name' property for the concept name and include a 'confidence' property initially set to 0.5
+    - Topic and Subtopic: use 'name' property for the concept name and include a 'confidence' property initially set to 0.5.
     - Topic nodes must also include 'topicID' property set to apoc.create.uuid()
     - Definition: use 'text' property for the explanation or description
     - Example: use 'text' property for the example or illustration

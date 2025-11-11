@@ -19,15 +19,47 @@ Structure: structure the graph nodes and relationships as follows:
     - A Cause node explaining motivations, conditions, or factors that led to a historical event or development.
         Causes describe why something happened and connect to Events or Topics.
     - A Consequence node explaining short- or long-term outcomes resulting from an event or topic.
-        Consequences show effects or results, linking back to the corresponding Event or Topic.
+        Consequencess show effects or results, linking back to the corresponding Event or Topic.
     - A Definition node providing short historical explanations or clarifications of terms, events, or concepts.
         Each Definition node connects to the relevant Topic, Event, or Concept to clarify its meaning or context.
     - A Source node representing cited works or references mentioned in the text.
         These nodes connect to Events, Topics, or Figures they describe, representing historiographical context.
 
 Use these standardized property names for each node type:
-    - Topic, Event, Figure, Location, Concept, Document, Cause, Consequence: use 'name' property for the title or entity name, include 'confidence' property initially set to 0.5, and must include 'topicID' property set to apoc.create.uuid()
-    - Definition, Cause, Consequence, Source: use 'text' property for the explanation or description text
+    - Topic and Subtopic: 
+        - REQUIRED: 'name' property for the title or entity name
+        - REQUIRED: 'confidence' property initially set to 0.5.
+        - REQUIRED: 'topicID' property set to apoc.create.uuid() (Topics only)
+    - Event: 
+        - REQUIRED: 'name' property to display the name of an event
+        - OPTIONAL: 'text' to describe or explain the historical event.
+    - Figure: 
+        - REQUIRED: 'name' property to give the name of a historical figure
+        - OPTIONAL: 'text' property to describe more about the historical figure.
+    - Location: 
+        - REQUIRED: 'name' property for naming a specific location
+        - OPTIONAL: 'text' property to describe and explain more about a location.
+    - Concept: 
+        - REQUIRED: 'name' property for the name of an abstract idea that doesn't fit into Topics, Event, Figure, Location, or Document. 
+        - OPTIONAL: 'text' property that describes or explains the concept.
+    - Document: 
+        - REQUIRED: 'name' property for the name of the historical document
+        - OPTIONAL: 'text' property to cite the historical document or describe the document further.
+    - Consequence: 
+        - REQUIRED: 'text' property for explaining the consequence or effect of an idea.
+    - Definition: 
+        - REQUIRED: 'text' property to give a meaning behind an idea.
+    - Cause: 
+        - REQUIRED: 'text' property for the explanation of the cause of a another node.
+    - Source: 
+        - REQUIRED: 'text' property for the explanation or description text.
+
+    - NEVER create an ode without at least one displayable property ('name' or 'text')
+    - All 'name' properties should be between 1 and 6 words long
+    - All 'text' properties do not have a wor count limit
+    - For nodes that require 'name', you MUST include the 'name' property - it cannot be empty
+    - If a node type requires 'name', do NOT use only 'text' as a substitute
+    
 
 Connect them using the below when applicable:
     - HAS_DEFINITION links a Topic, Event, or Concept to its Definition.
