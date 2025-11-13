@@ -918,14 +918,6 @@ async def get_user_profile_data(user_id: str, graph_id: str, review_threshold: f
                 "topicsToReview": topics_to_review,
             }
 
-            # Provide alternate key names for frontend compatibility
-            # Some frontends expect snake_case or different names (full_progress / topics_to_review)
-            profile["full_progress"] = progress
-            profile["topics_to_review"] = topics_to_review
-            # Keep legacy keys for backwards compatibility
-            profile["fullProgress"] = progress
-            profile["topicsToReviewSnake"] = topics_to_review
-
             logger.info(
                 f"Profile generated: {len(progress)} topics, {len(topics_to_review)} to review (threshold={review_threshold})."
             )
