@@ -11,7 +11,8 @@ from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
 from helpers import (chat_generate_cypher, chat_generate_conversation_response, generate_questions, 
                   generate_questions_with_answers, generate_langchain_questions, remove_code_block_markers, 
-                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress)
+                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress,
+                  get_user_profile_data)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
@@ -406,17 +407,26 @@ class VerifyAnswerRequest(BaseModel):
     question: str
     userAnswer: str
     correctAnswer: str
+    graphId: str  # required now to ensure progress is linked to a graph
 
 @app.post("/verify-answer")
 async def verify_answer(request: VerifyAnswerRequest):
     try:
-        # This will be implemented in the next steps
         is_correct, feedback, follow_up_question = await verify_user_answer(
             request.question, request.userAnswer, request.correctAnswer
         )
 
-        # Update confidence score
-        await update_confidence_score(request.userId, request.conceptId, is_correct, request.isRetry)
+        # Validate graphId present and update confidence score with graph context
+        if not request.graphId:
+            raise HTTPException(status_code=400, detail="graphId is required in verify-answer payload")
+
+        await update_confidence_score(
+            request.userId,
+            request.conceptId,
+            is_correct,
+            request.isRetry,
+            request.graphId
+        )
 
         return JSONResponse({
             "status": "success",
@@ -431,3 +441,19 @@ async def verify_answer(request: VerifyAnswerRequest):
 @app.get("/")
 async def root():
     return RedirectResponse(url="/docs")
+
+@app.get("/user/{user_id}/profile")
+async def get_user_profile(
+    user_id: str,
+    graph_id: str = Query(..., description="The unique identifier of the graph for which to fetch progress.")
+):
+    """
+    Retrieves a user's profile, including their progress on all topics
+    and a list of topics recommended for review.
+    """
+    try:
+        profile_data = await get_user_profile_data(user_id, graph_id)
+        return JSONResponse(status_code=200, content=profile_data)
+    except Exception as e:
+        logger.error(f"Error fetching user profile for {user_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
