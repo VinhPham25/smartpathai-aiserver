@@ -267,7 +267,7 @@ def showGraph(graph_id):
         nodes_result = session.run("""
             MATCH (n) 
             WHERE n.graphId = $graph_id 
-            RETURN n, elementId(n) as id
+            RETURN n, elementId(n) as elementId
         """, {"graph_id": graph_id})
 
         nodes = []
@@ -275,32 +275,48 @@ def showGraph(graph_id):
 
         for record in nodes_result:
             node = record['n']
-            node_id = record['id']
+            element_id = record['elementId']
+            
+            # Use topicID if it exists (for Topic nodes), otherwise use elementId
+            # This ensures consistency with question generation
+            node_id = dict(node).get('topicID', str(element_id))
+            
             node_data = {
-                'id': str(node_id),  # Convert ID to string for JSON compatibility
+                'id': node_id,  # Use topicID for Topic nodes, elementId for others
                 'labels': list(node.labels),  # Get node labels (Topic, Definition, etc.)
                 'properties': dict(node),  # All node properties
             }
             nodes.append(node_data)
-            node_id_map[node_id] = len(nodes) - 1  # Store index for relationship mapping
+            node_id_map[element_id] = node_id  # Map elementId to our chosen ID
 
         # Then get all relationships for the specific graph_id
         rel_result = session.run("""
             MATCH (source)-[r]->(target)
             WHERE source.graphId = $graph_id AND target.graphId = $graph_id
-            RETURN elementId(source) as source_id, elementId(target) as target_id, 
-                   type(r) as type, properties(r) as properties
+            RETURN elementId(source) as source_element_id, 
+                   elementId(target) as target_element_id,
+                   source.topicID as source_topic_id,
+                   target.topicID as target_topic_id,
+                   type(r) as type, 
+                   properties(r) as properties
         """, {"graph_id": graph_id})
 
         relationships = []
         for record in rel_result:
+            # Use topicID if available, otherwise use elementId
+            source_id = record['source_topic_id'] or str(record['source_element_id'])
+            target_id = record['target_topic_id'] or str(record['target_element_id'])
+            
             rel_data = {
-                'source': str(record['source_id']),
-                'target': str(record['target_id']),
+                'source': source_id,
+                'target': target_id,
                 'type': record['type'],
                 'properties': record['properties']
             }
             relationships.append(rel_data)
+
+        logger.info(f"Retrieved graph with {len(nodes)} nodes and {len(relationships)} relationships")
+        logger.info(f"Sample node IDs: {[n['id'] for n in nodes[:3]]}")
 
         return {
             'nodes': nodes,
