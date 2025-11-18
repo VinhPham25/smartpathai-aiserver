@@ -5,7 +5,7 @@ import openai
 import logging
 from typing import Dict, List, Union, Tuple, Optional
 from uuid import uuid4
-from neo4j import GraphDatabase
+from neo4j import GraphDatabase, READ_ACCESS
 from dotenv import load_dotenv
 from langchain.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
@@ -447,7 +447,8 @@ def get_random_question(session, existing_questions, graph_id):
 def generate_questions(graph_id):
     driver = get_driver()
     try:
-        with driver.session() as session:
+        # Use a read-only session so we don't need a WRITE server for profile queries
+        with driver.session(default_access_mode=READ_ACCESS) as session:
             unique_questions = set()
             while len(unique_questions) < 5:
                 question = get_random_question(session, unique_questions, graph_id)
@@ -548,9 +549,11 @@ def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
         driver.close()
 
 
-async def update_confidence_score(user_id: str, concept_id: str, is_correct: bool, is_retry: bool):
-    """
-    Updates the confidence score for a user on a specific concept.
+async def update_confidence_score(user_id: str, concept_id: str, is_correct: bool, is_retry: bool, graph_id: str):
+    """Update a user's confidence score for a concept (Topic).
+
+    Adds graphId to the Topic if provided and missing, preventing orphan Topic nodes
+    that don't appear in profile queries filtered by graphId.
     """
     if not user_id or not concept_id:
         logger.warning("Skipping confidence score update: missing user_id or concept_id.")
@@ -559,34 +562,38 @@ async def update_confidence_score(user_id: str, concept_id: str, is_correct: boo
     driver = get_driver()
     try:
         with driver.session() as session:
-            # Find the current progress or create a new one
+            # Merge user/topic and ensure graphId is set on topic
             result = session.run("""
                 MERGE (u:User {id: $user_id})
                 MERGE (t:Topic {topicID: $concept_id})
+                ON CREATE SET t.graphId = $graph_id
+                ON MATCH SET t.graphId = COALESCE(t.graphId, $graph_id)
                 MERGE (u)-[r:HAS_PROGRESS]->(t)
                 ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
                 ON MATCH SET r.updatedAt = timestamp()
-                RETURN r.confidenceScore as score
-            """, {"user_id": user_id, "concept_id": concept_id})
+                RETURN r.confidenceScore as score, t.graphId as topicGraphId
+            """, {"user_id": user_id, "concept_id": concept_id, "graph_id": graph_id})
 
-            current_score = result.single()["score"]
+            record = result.single()
+            current_score = record["score"]
+            topic_graph_id = record["topicGraphId"]
 
-            # Update score
+            # Adjust score
             if is_correct:
                 current_score += 0.1 if not is_retry else 0.05
             else:
                 current_score -= 0.1
 
-            # Clamp score between 0 and 1
             new_score = max(0, min(1, current_score))
 
-            # Save the new score
             session.run("""
                 MATCH (:User {id: $user_id})-[r:HAS_PROGRESS]->(:Topic {topicID: $concept_id})
                 SET r.confidenceScore = $new_score
             """, {"user_id": user_id, "concept_id": concept_id, "new_score": new_score})
 
-            logger.info(f"Updated confidence for user {user_id} on concept {concept_id} to {new_score}")
+            logger.info(
+                f"Updated confidence for user {user_id} on concept {concept_id} to {new_score} (graphId={topic_graph_id or graph_id})"
+            )
 
     except Exception as e:
         logger.error(f"Error updating confidence score: {str(e)}")
@@ -741,13 +748,13 @@ def update_topic_exposure(session, graph_id: str, topic_name: str):
         logger.info(f"Updated exposure count for '{topic_name}' to {record['new_count']}")
 
 
-def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress_dict: Dict = None) -> List[dict]:
+def generate_langchain_questions(graph_id: str, length: int = 5, progress_dict: Dict = None) -> List[dict]:
     """
     Generate mixed questions using LangChain with confidence-based topic selection and difficulty.
 
     Args:
         graph_id: The graph to generate questions from
-        num_questions: Number of questions to generate
+        length: Number of questions to generate
         progress_dict: Dict mapping topicID to confidence score (0.0-1.0)
     """
     driver = get_driver()
@@ -757,7 +764,7 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
             used_topics = set()
             questions = []
             attempts = 0
-            max_attempts = num_questions * 2  # Allow some extra attempts in case of failures
+            max_attempts = length * 2  # Allow some extra attempts in case of failures
 
             # Convert progress_dict keys from conceptId to topicID if needed
             # Assuming progress_dict already uses topicID as keys
@@ -777,7 +784,7 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
                 logger.warning("No topics found in graph")
                 return []
 
-            while len(questions) < num_questions and attempts < max_attempts:
+            while len(questions) < length and attempts < max_attempts:
                 attempts += 1
 
                 # Reset used_topics if we've used all topics but still need questions
@@ -796,9 +803,6 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
                 question_type, difficulty = select_question_type_by_confidence(topic_data["confidence_score"])
 
                 logger.info(f"Topic: {topic_data['topic_name']}, Confidence: {topic_data['confidence_score']:.2f}, Type: {question_type}, Difficulty: {difficulty}")
-
-                # Update exposure count after selecting this topic
-                update_topic_exposure(session, graph_id, topic_data["topic_name"])
 
                 if question_type == "mcq":
                     if difficulty == "basic":
@@ -917,6 +921,9 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
                     # Parse JSON
                     q = json.loads(response_text)
 
+                    # Update exposure count only after a successful generation
+                    update_topic_exposure(session, graph_id, topic_data["topic_name"])
+
                     # Add ID
                     q["id"] = str(uuid4())
 
@@ -950,7 +957,7 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
                     logger.error(f"Raw response: {response_text}")
                     continue
                 except Exception as e:
-                    logger.error(f"Error generating question after {len(questions)} questions: {str(e)}")
+                    logger.error(f"Error generating question for topic '{topic_data['topic_name']}': {str(e)}")
                     continue
 
             return questions
@@ -960,3 +967,68 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
         raise
     finally:
         driver.close()
+
+
+async def get_user_profile_data(user_id: str, graph_id: str, review_threshold: float = 0.6, max_topics_to_review: int = 10) -> Dict:
+    """
+    Returns a user's profile based on Neo4j data.
+
+    - progress: all topics in the graph with confidence scores (defaults to 0.5 if none exists)
+    - topicsToReview: topics with confidence below the review_threshold, sorted ascending, limited to max_topics_to_review
+    """
+    logger.info(f"Generating profile data for user {user_id} and graph {graph_id}")
+
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            # Fetch all topics and optional user progress
+            result = session.run(
+                """
+                MATCH (t:Topic)
+                WHERE t.graphId = $graph_id
+                OPTIONAL MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(t)
+                RETURN t.topicID AS topicId,
+                       t.name AS topicName,
+                       COALESCE(r.confidenceScore, 0.5) AS confidenceScore
+                ORDER BY topicName
+                """,
+                {"graph_id": graph_id, "user_id": user_id}
+            )
+
+            progress = [
+                {
+                    "topicId": record["topicId"],
+                    "topicName": record["topicName"],
+                    "confidenceScore": float(record["confidenceScore"]) if record["confidenceScore"] is not None else 0.5,
+                }
+                for record in result
+            ]
+
+            # Compute topics to review
+            topics_to_review = [p for p in progress if p["confidenceScore"] < review_threshold]
+            topics_to_review.sort(key=lambda p: p["confidenceScore"])  # lowest confidence first
+            if max_topics_to_review:
+                topics_to_review = topics_to_review[:max_topics_to_review]
+
+            profile = {
+                "userId": user_id,
+                "graphId": graph_id,
+                "progress": progress,
+                "topicsToReview": topics_to_review,
+            }
+
+            logger.info(
+                f"Profile generated: {len(progress)} topics, {len(topics_to_review)} to review (threshold={review_threshold})."
+            )
+
+            return profile
+
+    except Exception as e:
+        logger.error(f"Error fetching user profile from Neo4j: {str(e)}")
+        # Re-raise to be handled by API layer
+        raise
+    finally:
+        try:
+            driver.close()
+        except Exception:
+            pass

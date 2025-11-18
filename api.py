@@ -1,7 +1,7 @@
 from fastapi import FastAPI, UploadFile, HTTPException, Query, Body
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
-from typing import Dict, Optional
+from typing import Dict, Optional, Literal
 import shutil
 import os
 import uuid
@@ -11,7 +11,8 @@ from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
 from helpers import (chat_generate_cypher, classify_document_subject, chat_generate_conversation_response, generate_questions, 
                   generate_questions_with_answers, generate_langchain_questions, remove_code_block_markers, 
-                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress, store_graph_metadata, get_graph_subject)
+                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress, store_graph_metadata, get_graph_subject,
+                  get_user_profile_data, validate_cypher_has_node_labels)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
@@ -151,6 +152,15 @@ async def process_pdf(
                     cypher_query = chat_generate_cypher(chunk, global_schema, graph_id, subject)
                     if cypher_query:
                         cypher_query = remove_code_block_markers(cypher_query)
+                        
+                        # Validate that all nodes have labels
+                        is_valid, issues = validate_cypher_has_node_labels(cypher_query)
+                        if not is_valid:
+                            logger.warning(f"Chunk {chunk_idx}: Cypher query contains nodes without labels:")
+                            for issue in issues:
+                                logger.warning(f"  - {issue}")
+                            # Still execute, but log the warning - the showGraph function will handle it
+                        
                         neo4j_handler.execute_cypher(cypher_query)
                         processed_chunks += 1
                         logger.info(f"Processed chunk {processed_chunks} successfully")
@@ -250,18 +260,65 @@ async def generate_conversation_response(
 
 @app.get("/view-graph")
 async def view_graph(graph_id: str = Query(..., description="The unique identifier of the graph to view")):
+    requested_graph_id = None
     try:
-        graph = showGraph(graph_id)
-        subject = get_graph_subject(graph_id)
+        # Validate graph_id is provided and not empty
+        if not graph_id or not graph_id.strip():
+            logger.error("view-graph called with empty or missing graph_id")
+            raise HTTPException(status_code=400, detail="graph_id is required and cannot be empty")
+        
+        requested_graph_id = graph_id.strip()
+        logger.info(f"Viewing graph with graph_id: {requested_graph_id}")
+        
+        # Verify graph exists before retrieving
+        driver = get_driver()
+        try:
+            with driver.session() as session:
+                result = session.run("""
+                    MATCH (n) 
+                    WHERE n.graphId = $graph_id 
+                    RETURN count(n) as node_count
+                """, {"graph_id": requested_graph_id})
+                record = result.single()
+                if not record or record["node_count"] == 0:
+                    logger.warning(f"Graph with ID {requested_graph_id} not found (0 nodes)")
+                    raise HTTPException(status_code=404, detail=f"Graph with ID {requested_graph_id} not found")
+                logger.info(f"Graph {requested_graph_id} exists with {record['node_count']} nodes")
+        finally:
+            driver.close()
+        
+        # Retrieve the graph data
+        graph = showGraph(requested_graph_id)
+        subject = get_graph_subject(requested_graph_id)
+        
+        # Validate that all nodes have labels - this should never happen but double-check
+        nodes_without_labels = []
+        for node in graph.get('nodes', []):
+            if not node.get('labels') or len(node.get('labels', [])) == 0:
+                nodes_without_labels.append(node.get('id', 'unknown'))
+                # Force a label if somehow we still have empty labels
+                node['labels'] = ['Unknown']
+                logger.error(f"CRITICAL: Node {node.get('id')} in response has no labels! Forcing 'Unknown' label.")
+        
+        if nodes_without_labels:
+            logger.error(f"Found {len(nodes_without_labels)} nodes without labels in response: {nodes_without_labels}")
+        
+        # Log what we're returning
+        logger.info(f"Returning graph for graph_id: {requested_graph_id} with {len(graph.get('nodes', []))} nodes and {len(graph.get('relationships', []))} relationships")
         
         return JSONResponse({
             "status": "success",
             "graph": graph,
-            "graph_id": graph_id,
-            "subject": subject  # Include subject in response
+            "graph_id": requested_graph_id,  # Always include graph_id in response for verification
+            "subject": subject,
+            "node_count": len(graph.get('nodes', [])),
+            "relationship_count": len(graph.get('relationships', []))
         })
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Error viewing graph: {e}")
+        graph_id_str = requested_graph_id if requested_graph_id else "unknown"
+        logger.error(f"Error viewing graph for graph_id {graph_id_str}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/generate-questions")
@@ -281,8 +338,9 @@ async def get_questions(graph_id: str = Query(..., description="The unique ident
 @app.post("/questions/{graph_id}")
 def get_questions(
     graph_id: str,
-    user_id: str = Query(None, description="Optional user ID to tailor questions to their progress."),
-    use_langchain: bool = True,
+    user_id: Optional[str] = Query(None, description="Optional user ID to tailor questions to their progress."),
+    length: int = Query(5, enum=[5, 10, 15], description="Number of questions to generate."),
+    use_langchain: bool = Query(True, description="Use LangChain-backed generator."),
 ):
     """Get all questions with answers for a given graph"""
     driver = None
@@ -317,7 +375,7 @@ def get_questions(
         # Generate questions (these functions handle their own driver connections)
         if use_langchain:
             logger.info(f"Using LangChain to generate questions for graph {graph_id}")
-            questions = generate_langchain_questions(graph_id, progress_dict=progress)
+            questions = generate_langchain_questions(graph_id, progress_dict=progress, length=length)
         else:
             logger.info(f"Using legacy method to generate questions for graph {graph_id}")
             questions = generate_questions_with_answers(graph_id)
@@ -418,17 +476,26 @@ class VerifyAnswerRequest(BaseModel):
     question: str
     userAnswer: str
     correctAnswer: str
+    graphId: str  # required now to ensure progress is linked to a graph
 
 @app.post("/verify-answer")
 async def verify_answer(request: VerifyAnswerRequest):
     try:
-        # This will be implemented in the next steps
         is_correct, feedback, follow_up_question = await verify_user_answer(
             request.question, request.userAnswer, request.correctAnswer
         )
 
-        # Update confidence score
-        await update_confidence_score(request.userId, request.conceptId, is_correct, request.isRetry)
+        # Validate graphId present and update confidence score with graph context
+        if not request.graphId:
+            raise HTTPException(status_code=400, detail="graphId is required in verify-answer payload")
+
+        await update_confidence_score(
+            request.userId,
+            request.conceptId,
+            is_correct,
+            request.isRetry,
+            request.graphId
+        )
 
         return JSONResponse({
             "status": "success",
@@ -443,3 +510,19 @@ async def verify_answer(request: VerifyAnswerRequest):
 @app.get("/")
 async def root():
     return RedirectResponse(url="/docs")
+
+@app.get("/user/{user_id}/profile")
+async def get_user_profile(
+    user_id: str,
+    graph_id: str = Query(..., description="The unique identifier of the graph for which to fetch progress.")
+):
+    """
+    Retrieves a user's profile, including their progress on all topics
+    and a list of topics recommended for review.
+    """
+    try:
+        profile_data = await get_user_profile_data(user_id, graph_id)
+        return JSONResponse(status_code=200, content=profile_data)
+    except Exception as e:
+        logger.error(f"Error fetching user profile for {user_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
