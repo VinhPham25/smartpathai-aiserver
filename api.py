@@ -1,7 +1,7 @@
 from fastapi import FastAPI, UploadFile, HTTPException, Query, Body
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
-from typing import Dict, Optional, Literal
+from typing import Dict, Optional
 import shutil
 import os
 import uuid
@@ -9,10 +9,9 @@ import time
 from neo4j import GraphDatabase
 from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
-from helpers import (chat_generate_cypher, classify_document_subject, chat_generate_conversation_response, generate_questions, 
+from helpers import (chat_generate_cypher, chat_generate_conversation_response, generate_questions, 
                   generate_questions_with_answers, generate_langchain_questions, remove_code_block_markers, 
-                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress, store_graph_metadata, get_graph_subject,
-                  get_user_profile_data)
+                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
@@ -127,16 +126,6 @@ async def process_pdf(
         refined_chunks = text_splitter.split_text(text_content)
         logger.info(f"Split text into {len(refined_chunks)} chunks")
 
-        try:
-            subject = classify_document_subject(refined_chunks, max_chunks=3)
-            logger.info(f"Document classified as subject: {subject}")
-        except Exception as e:
-            logger.error(f"Error classifying subject: {str(e)}")
-            subject = "other"
-            logger.info("Falling back to 'other' subject")
-
-        store_graph_metadata(graph_id, subject)
-
         # Process chunks in batches
         batch_size = 10
         total_chunks = len(refined_chunks)
@@ -149,7 +138,8 @@ async def process_pdf(
 
             for chunk_idx, chunk in enumerate(batch, start=i):
                 try:
-                    cypher_query = chat_generate_cypher(chunk, global_schema, graph_id, subject)
+                    # Generate and execute Cypher query with graph_id
+                    cypher_query = chat_generate_cypher(chunk, global_schema, graph_id)
                     if cypher_query:
                         cypher_query = remove_code_block_markers(cypher_query)
                         neo4j_handler.execute_cypher(cypher_query)
@@ -168,14 +158,23 @@ async def process_pdf(
             os.remove(file_path)  # Remove uploaded file after processing
         logger.info("Cleanup completed")
 
+        # Generate embeddings for the processed graph
+        try:
+            from helpers import store_node_embeddings
+            logger.info(f"Generating embeddings for graph {graph_id}")
+            store_node_embeddings(graph_id)
+            logger.info(f"Embeddings generated successfully for graph {graph_id}")
+        except Exception as embedding_error:
+            logger.error(f"Error generating embeddings: {str(embedding_error)}")
+            # Don't fail the whole request if embedding generation fails
+
         action_type = "updated" if graph_id else "created"
         response_data = {
             "status": "success",
             "message": f"PDF processed successfully. Graph {action_type}. {processed_chunks} chunks processed.",
             "total_chunks": total_chunks,
             "processed_chunks": processed_chunks,
-            "graph_id": graph_id,
-            "subject": subject  # Include subject in response
+            "graph_id": graph_id
         }
         
         if failed_chunks:
@@ -251,65 +250,98 @@ async def generate_conversation_response(
 
 @app.get("/view-graph")
 async def view_graph(graph_id: str = Query(..., description="The unique identifier of the graph to view")):
-    requested_graph_id = None
     try:
-        # Validate graph_id is provided and not empty
-        if not graph_id or not graph_id.strip():
-            logger.error("view-graph called with empty or missing graph_id")
-            raise HTTPException(status_code=400, detail="graph_id is required and cannot be empty")
-        
-        requested_graph_id = graph_id.strip()
-        logger.info(f"Viewing graph with graph_id: {requested_graph_id}")
-        
-        # Verify graph exists before retrieving
-        driver = get_driver()
-        try:
-            with driver.session() as session:
-                result = session.run("""
-                    MATCH (n) 
-                    WHERE n.graphId = $graph_id 
-                    RETURN count(n) as node_count
-                """, {"graph_id": requested_graph_id})
-                record = result.single()
-                if not record or record["node_count"] == 0:
-                    logger.warning(f"Graph with ID {requested_graph_id} not found (0 nodes)")
-                    raise HTTPException(status_code=404, detail=f"Graph with ID {requested_graph_id} not found")
-                logger.info(f"Graph {requested_graph_id} exists with {record['node_count']} nodes")
-        finally:
-            driver.close()
-        
-        # Retrieve the graph data
-        graph = showGraph(requested_graph_id)
-        subject = get_graph_subject(requested_graph_id)
-        
-        # Validate that all nodes have labels - this should never happen but double-check
-        nodes_without_labels = []
-        for node in graph.get('nodes', []):
-            if not node.get('labels') or len(node.get('labels', [])) == 0:
-                nodes_without_labels.append(node.get('id', 'unknown'))
-                # Force a label if somehow we still have empty labels
-                node['labels'] = ['Unknown']
-                logger.error(f"CRITICAL: Node {node.get('id')} in response has no labels! Forcing 'Unknown' label.")
-        
-        if nodes_without_labels:
-            logger.error(f"Found {len(nodes_without_labels)} nodes without labels in response: {nodes_without_labels}")
-        
-        # Log what we're returning
-        logger.info(f"Returning graph for graph_id: {requested_graph_id} with {len(graph.get('nodes', []))} nodes and {len(graph.get('relationships', []))} relationships")
-        
+        graph = showGraph(graph_id)
         return JSONResponse({
             "status": "success",
             "graph": graph,
-            "graph_id": requested_graph_id,  # Always include graph_id in response for verification
-            "subject": subject,
-            "node_count": len(graph.get('nodes', [])),
-            "relationship_count": len(graph.get('relationships', []))
+            "graph_id": graph_id
         })
-    except HTTPException:
-        raise
     except Exception as e:
-        graph_id_str = requested_graph_id if requested_graph_id else "unknown"
-        logger.error(f"Error viewing graph for graph_id {graph_id_str}: {e}")
+        logger.error(f"Error viewing graph: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/search-graph")
+async def search_graph(
+    graph_id: str = Query(..., description="The unique identifier of the graph to search"),
+    query: str = Query(..., description="Search query string")
+):
+    """
+    Basic keyword search in the knowledge graph.
+    Searches node names and descriptions for matching terms.
+    """
+    try:
+        from helpers import search_graph_nodes
+        
+        results = search_graph_nodes(graph_id, query)
+        
+        return JSONResponse({
+            "status": "success",
+            "query": query,
+            "node_ids": results,
+            "count": len(results)
+        })
+    except Exception as e:
+        logger.error(f"Error searching graph: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/semantic-search-graph")
+async def semantic_search_graph(
+    graph_id: str = Query(..., description="The unique identifier of the graph to search"),
+    query: str = Query(..., description="Search query string"),
+    top_k: int = Query(10, description="Number of top results to return")
+):
+    """
+    Semantic search in the knowledge graph using embeddings.
+    Finds nodes by meaning similarity, not just keyword matching.
+    """
+    try:
+        from helpers import semantic_search_graph_nodes
+        
+        results = semantic_search_graph_nodes(graph_id, query, top_k)
+        
+        # Extract just the node IDs for frontend highlighting
+        node_ids = [node_id for node_id, _ in results]
+        
+        # Include similarity scores for debugging/ranking
+        detailed_results = [
+            {"node_id": node_id, "similarity": similarity}
+            for node_id, similarity in results
+        ]
+        
+        return JSONResponse({
+            "status": "success",
+            "query": query,
+            "node_ids": node_ids,
+            "detailed_results": detailed_results,
+            "count": len(node_ids)
+        })
+    except Exception as e:
+        logger.error(f"Error in semantic search: {e}")
+        logger.exception("Full traceback:")
+        raise HTTPException(status_code=500, detail=f"Semantic search failed: {str(e)}")
+
+
+@app.post("/generate-embeddings")
+async def generate_embeddings_endpoint(
+    graph_id: str = Query(..., description="The graph ID to generate embeddings for")
+):
+    """
+    Generate and store embeddings for all nodes in a graph.
+    This should be called after PDF processing or periodically.
+    """
+    try:
+        from helpers import store_node_embeddings
+        
+        store_node_embeddings(graph_id)
+        
+        return JSONResponse({
+            "status": "success",
+            "message": f"Embeddings generated for graph {graph_id}"
+        })
+    except Exception as e:
+        logger.error(f"Error generating embeddings: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/generate-questions")
@@ -332,6 +364,8 @@ def get_questions(
     user_id: Optional[str] = Query(None, description="Optional user ID to tailor questions to their progress."),
     length: int = Query(5, enum=[5, 10, 15], description="Number of questions to generate."),
     use_langchain: bool = Query(True, description="Use LangChain-backed generator."),
+    question_type: Optional[str] = Query(None, description="Filter by question type: 'mcq', 'tf', 'open_ended', or None for random mix."),
+    format: Optional[str] = Query(None, description="Alternative parameter name for question_type (same as question_type)."),
 ):
     """Get all questions with answers for a given graph"""
     driver = None
@@ -365,8 +399,39 @@ def get_questions(
 
         # Generate questions (these functions handle their own driver connections)
         if use_langchain:
-            logger.info(f"Using LangChain to generate questions for graph {graph_id}")
-            questions = generate_langchain_questions(graph_id, progress_dict=progress, length=length)
+            # Support both 'question_type' and 'format' parameters (format is alias from frontend)
+            question_type_value = question_type or format
+            logger.info(f"Received question_type='{question_type}', format='{format}', combined value='{question_type_value}'")
+            
+            question_type_filter = question_type_value.lower().strip() if question_type_value else None
+            
+            # Map common frontend values to backend values
+            if question_type_filter:
+                # Normalize the question type - handle all possible variations
+                # Mixed/Random variations (should result in None for random mix)
+                if question_type_filter in ["mixed", "random", "all", "any", "none", ""]:
+                    question_type_filter = None  # Random mix of all types
+                # True/False variations
+                elif question_type_filter in ["true_false", "truefalse", "true-false", "true/false", "true false", "tf", "t/f"]:
+                    question_type_filter = "tf"
+                # Multiple Choice variations
+                elif question_type_filter in ["multiple_choice", "multiplechoice", "multiple-choice", "multiple/choice", "multiple choice", "mcq", "mc"]:
+                    question_type_filter = "mcq"
+                # Open-ended variations
+                elif question_type_filter in ["open_ended", "openended", "open-ended", "open/ended", "open ended", "oe"]:
+                    question_type_filter = "open_ended"
+                # If it's already one of the standard values, keep it
+                elif question_type_filter in ["tf", "mcq", "open_ended"]:
+                    pass  # Already correct
+                else:
+                    logger.warning(f"Unknown question type '{question_type_filter}', defaulting to random mix")
+                    question_type_filter = None
+            
+            if question_type_filter:
+                logger.info(f"Using LangChain to generate {question_type_filter} questions for graph {graph_id}")
+            else:
+                logger.info(f"Using LangChain to generate random mix of questions for graph {graph_id}")
+            questions = generate_langchain_questions(graph_id, progress_dict=progress, num_questions=length, question_type=question_type_filter)
         else:
             logger.info(f"Using legacy method to generate questions for graph {graph_id}")
             questions = generate_questions_with_answers(graph_id)
@@ -467,26 +532,17 @@ class VerifyAnswerRequest(BaseModel):
     question: str
     userAnswer: str
     correctAnswer: str
-    graphId: str  # required now to ensure progress is linked to a graph
 
 @app.post("/verify-answer")
 async def verify_answer(request: VerifyAnswerRequest):
     try:
+        # This will be implemented in the next steps
         is_correct, feedback, follow_up_question = await verify_user_answer(
             request.question, request.userAnswer, request.correctAnswer
         )
 
-        # Validate graphId present and update confidence score with graph context
-        if not request.graphId:
-            raise HTTPException(status_code=400, detail="graphId is required in verify-answer payload")
-
-        await update_confidence_score(
-            request.userId,
-            request.conceptId,
-            is_correct,
-            request.isRetry,
-            request.graphId
-        )
+        # Update confidence score
+        await update_confidence_score(request.userId, request.conceptId, is_correct, request.isRetry)
 
         return JSONResponse({
             "status": "success",
@@ -498,153 +554,6 @@ async def verify_answer(request: VerifyAnswerRequest):
         logger.error(f"Error verifying answer: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.post("/fix-nodes-without-labels")
-async def fix_nodes_without_labels(graph_id: str = Query(..., description="The unique identifier of the graph to fix")):
-    """
-    Fix all nodes in a graph that don't have labels by inferring and adding appropriate labels.
-    """
-    try:
-        if not graph_id or not graph_id.strip():
-            raise HTTPException(status_code=400, detail="graph_id is required and cannot be empty")
-        
-        graph_id = graph_id.strip()
-        logger.info(f"Fixing nodes without labels for graph_id: {graph_id}")
-        
-        driver = get_driver()
-        fixed_count = 0
-        failed_count = 0
-        
-        try:
-            with driver.session() as session:
-                # Find all nodes without labels
-                result = session.run("""
-                    MATCH (n)
-                    WHERE n.graphId = $graph_id AND size(labels(n)) = 0
-                    RETURN elementId(n) as elementId, n
-                """, {"graph_id": graph_id})
-                
-                nodes_to_fix = []
-                for record in result:
-                    nodes_to_fix.append({
-                        'element_id': record['elementId'],
-                        'node': record['n'],
-                        'props': dict(record['n'])
-                    })
-                
-                logger.info(f"Found {len(nodes_to_fix)} nodes without labels")
-                
-                for node_info in nodes_to_fix:
-                    element_id = node_info['element_id']
-                    node_props = node_info['props']
-                    inferred_label = None
-                    
-                    # Infer label using same logic as showGraph
-                    if 'topicID' in node_props:
-                        inferred_label = 'Topic'
-                    elif 'name' in node_props:
-                        # Check relationships
-                        rel_check = session.run("""
-                            MATCH (n)
-                            WHERE elementId(n) = $element_id
-                            OPTIONAL MATCH (n)-[r]->(other)
-                            WHERE other.graphId = $graph_id
-                            WITH collect(DISTINCT type(r)) as out_rel_types
-                            OPTIONAL MATCH (other)-[r2]->(n)
-                            WHERE other.graphId = $graph_id
-                            WITH out_rel_types, collect(DISTINCT type(r2)) as in_rel_types
-                            RETURN out_rel_types, in_rel_types
-                        """, {"element_id": element_id, "graph_id": graph_id})
-                        
-                        rel_record = rel_check.single()
-                        out_rels = rel_record["out_rel_types"] if rel_record else []
-                        in_rels = rel_record["in_rel_types"] if rel_record else []
-                        all_rels = out_rels + in_rels
-                        
-                        if 'HAS_DEFINITION' in all_rels or 'HAS_EXAMPLE' in all_rels or 'HAS_SUBTOPIC' in all_rels:
-                            inferred_label = 'Topic'
-                        else:
-                            inferred_label = 'Topic'  # Default
-                    elif 'text' in node_props:
-                        # Check incoming relationships
-                        rel_check = session.run("""
-                            MATCH (n)
-                            WHERE elementId(n) = $element_id
-                            OPTIONAL MATCH (other)-[r]->(n)
-                            WHERE other.graphId = $graph_id
-                            RETURN collect(DISTINCT type(r)) as in_rel_types
-                        """, {"element_id": element_id, "graph_id": graph_id})
-                        
-                        rel_record = rel_check.single()
-                        in_rels = rel_record["in_rel_types"] if rel_record else []
-                        
-                        if 'HAS_DEFINITION' in in_rels:
-                            inferred_label = 'Definition'
-                        elif 'HAS_EXAMPLE' in in_rels:
-                            inferred_label = 'Example'
-                        elif 'SOURCED_FROM' in in_rels:
-                            inferred_label = 'Source'
-                        elif 'APPLICATION_OF' in in_rels:
-                            inferred_label = 'Application'
-                        else:
-                            inferred_label = 'Definition'
-                    else:
-                        inferred_label = 'Unknown'
-                    
-                    if inferred_label and inferred_label != 'Unknown':
-                        try:
-                            safe_label = ''.join(c for c in inferred_label if c.isalnum() or c == '_')
-                            fix_query = f"""
-                                MATCH (n)
-                                WHERE elementId(n) = $element_id AND n.graphId = $graph_id
-                                SET n:{safe_label}
-                                RETURN n
-                            """
-                            fix_result = session.run(fix_query, {"element_id": element_id, "graph_id": graph_id})
-                            
-                            if fix_result.single():
-                                fixed_count += 1
-                                logger.info(f"Fixed node {element_id} with label '{safe_label}'")
-                            else:
-                                failed_count += 1
-                                logger.warning(f"Could not fix node {element_id}")
-                        except Exception as e:
-                            failed_count += 1
-                            logger.error(f"Error fixing node {element_id}: {str(e)}")
-                    else:
-                        failed_count += 1
-                        logger.warning(f"Could not infer label for node {element_id}")
-        
-        finally:
-            driver.close()
-        
-        return JSONResponse({
-            "status": "success",
-            "message": f"Fixed {fixed_count} nodes, {failed_count} failed",
-            "fixed_count": fixed_count,
-            "failed_count": failed_count,
-            "graph_id": graph_id
-        })
-        
-    except Exception as e:
-        logger.error(f"Error fixing nodes without labels: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
 @app.get("/")
 async def root():
     return RedirectResponse(url="/docs")
-
-@app.get("/user/{user_id}/profile")
-async def get_user_profile(
-    user_id: str,
-    graph_id: str = Query(..., description="The unique identifier of the graph for which to fetch progress.")
-):
-    """
-    Retrieves a user's profile, including their progress on all topics
-    and a list of topics recommended for review.
-    """
-    try:
-        profile_data = await get_user_profile_data(user_id, graph_id)
-        return JSONResponse(status_code=200, content=profile_data)
-    except Exception as e:
-        logger.error(f"Error fetching user profile for {user_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
