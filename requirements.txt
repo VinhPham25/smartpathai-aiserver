@@ -55,6 +55,7 @@ networkx==3.4.2
 numpy==1.26.3
 ollama==0.4.7
 openai==1.69.0
+scikit-learn==1.3.2
 orjson==3.10.16
 outcome==1.3.0.post0
 packaging==23.2

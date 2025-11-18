@@ -944,3 +944,220 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
         raise
     finally:
         driver.close()
+
+
+def search_graph_nodes(graph_id: str, query: str) -> List[str]:
+    """
+    Perform basic keyword search on graph nodes.
+    Searches in node names, text, descriptions, and other text properties.
+    
+    Args:
+        graph_id: The graph ID to search within
+        query: Search query string
+        
+    Returns:
+        List of node IDs (elementId) that match the query
+    """
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            # Case-insensitive search across multiple properties
+            cypher_query = """
+                MATCH (n)
+                WHERE n.graphId = $graph_id
+                AND (
+                    toLower(n.name) CONTAINS toLower($query)
+                    OR toLower(n.text) CONTAINS toLower($query)
+                    OR toLower(n.description) CONTAINS toLower($query)
+                    OR toLower(n.explanation) CONTAINS toLower($query)
+                    OR toLower(n.illustration) CONTAINS toLower($query)
+                )
+                RETURN elementId(n) as node_id, n.name as name, labels(n) as labels
+                LIMIT 50
+            """
+            
+            result = session.run(cypher_query, {
+                "graph_id": graph_id,
+                "query": query
+            })
+            
+            node_ids = [record["node_id"] for record in result]
+            
+            logger.info(f"Search for '{query}' in graph {graph_id}: found {len(node_ids)} nodes")
+            
+            return node_ids
+    except Exception as e:
+        logger.error(f"Error in search_graph_nodes: {str(e)}")
+        raise
+    finally:
+        driver.close()
+
+
+def generate_embedding(text: str) -> List[float]:
+    """
+    Generate embedding vector for given text using OpenAI's embedding model.
+    
+    Args:
+        text: Text to embed
+        
+    Returns:
+        List of floats representing the embedding vector
+    """
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+    
+    try:
+        # Use OpenAI's text-embedding-3-small model (cheaper and fast)
+        response = openai.embeddings.create(
+            input=text,
+            model="text-embedding-3-small"
+        )
+        
+        embedding = response.data[0].embedding
+        logger.info(f"Generated embedding of length {len(embedding)} for text: {text[:50]}...")
+        
+        return embedding
+    except Exception as e:
+        logger.error(f"Error generating embedding: {str(e)}")
+        raise
+
+
+def store_node_embeddings(graph_id: str):
+    """
+    Generate and store embeddings for all nodes in a graph.
+    This should be called after PDF processing completes.
+    
+    Args:
+        graph_id: The graph ID to process
+    """
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            # Get all nodes that need embeddings
+            result = session.run("""
+                MATCH (n)
+                WHERE n.graphId = $graph_id
+                AND n.embedding IS NULL
+                RETURN elementId(n) as node_id, 
+                       n.name as name,
+                       n.text as text,
+                       n.description as description,
+                       labels(n) as labels
+            """, {"graph_id": graph_id})
+            
+            nodes = list(result)
+            logger.info(f"Processing embeddings for {len(nodes)} nodes in graph {graph_id}")
+            
+            for record in nodes:
+                node_id = record["node_id"]
+                
+                # Construct text to embed (combine available fields)
+                text_parts = []
+                if record["name"]:
+                    text_parts.append(f"Name: {record['name']}")
+                if record["text"]:
+                    text_parts.append(f"Content: {record['text']}")
+                if record["description"]:
+                    text_parts.append(f"Description: {record['description']}")
+                if record["labels"]:
+                    text_parts.append(f"Type: {', '.join(record['labels'])}")
+                
+                if not text_parts:
+                    continue  # Skip nodes with no text content
+                
+                combined_text = ". ".join(text_parts)
+                
+                # Generate embedding
+                embedding = generate_embedding(combined_text)
+                
+                # Store embedding in Neo4j
+                session.run("""
+                    MATCH (n)
+                    WHERE elementId(n) = $node_id
+                    SET n.embedding = $embedding
+                """, {
+                    "node_id": node_id,
+                    "embedding": embedding
+                })
+                
+                logger.info(f"Stored embedding for node {node_id}")
+            
+            logger.info(f"Completed embedding generation for graph {graph_id}")
+            
+    except Exception as e:
+        logger.error(f"Error storing node embeddings: {str(e)}")
+        raise
+    finally:
+        driver.close()
+
+
+def cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
+    """Calculate cosine similarity between two vectors."""
+    import numpy as np
+    vec1_arr = np.array(vec1)
+    vec2_arr = np.array(vec2)
+    
+    dot_product = np.dot(vec1_arr, vec2_arr)
+    norm1 = np.linalg.norm(vec1_arr)
+    norm2 = np.linalg.norm(vec2_arr)
+    
+    if norm1 == 0 or norm2 == 0:
+        return 0.0
+    
+    return float(dot_product / (norm1 * norm2))
+
+
+def semantic_search_graph_nodes(graph_id: str, query: str, top_k: int = 10) -> List[Tuple[str, float]]:
+    """
+    Perform semantic search using embeddings.
+    
+    Args:
+        graph_id: The graph ID to search within
+        query: Search query string
+        top_k: Number of top results to return
+        
+    Returns:
+        List of tuples (node_id, similarity_score) sorted by relevance
+    """
+    # Generate embedding for search query
+    query_embedding = generate_embedding(query)
+    
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            # Get all nodes with embeddings
+            result = session.run("""
+                MATCH (n)
+                WHERE n.graphId = $graph_id
+                AND n.embedding IS NOT NULL
+                RETURN elementId(n) as node_id, 
+                       n.embedding as embedding,
+                       n.name as name,
+                       labels(n) as labels
+            """, {"graph_id": graph_id})
+            
+            # Calculate similarity for each node
+            similarities = []
+            for record in result:
+                node_id = record["node_id"]
+                node_embedding = record["embedding"]
+                
+                similarity = cosine_similarity(query_embedding, node_embedding)
+                similarities.append((node_id, similarity))
+                
+                logger.debug(f"Node {record['name']}: similarity = {similarity:.3f}")
+            
+            # Sort by similarity (descending) and get top_k
+            similarities.sort(key=lambda x: x[1], reverse=True)
+            top_results = similarities[:top_k]
+            
+            logger.info(f"Semantic search for '{query}': found {len(similarities)} nodes, returning top {len(top_results)}")
+            
+            return top_results
+            
+    except Exception as e:
+        logger.error(f"Error in semantic_search_graph_nodes: {str(e)}")
+        raise
+    finally:
+        driver.close()

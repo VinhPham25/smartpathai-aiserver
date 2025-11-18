@@ -167,6 +167,16 @@ async def process_pdf(
             os.remove(file_path)  # Remove uploaded file after processing
         logger.info("Cleanup completed")
 
+        # Generate embeddings for the processed graph
+        try:
+            from helpers import store_node_embeddings
+            logger.info(f"Generating embeddings for graph {graph_id}")
+            store_node_embeddings(graph_id)
+            logger.info(f"Embeddings generated successfully for graph {graph_id}")
+        except Exception as embedding_error:
+            logger.error(f"Error generating embeddings: {str(embedding_error)}")
+            # Don't fail the whole request if embedding generation fails
+
         action_type = "updated" if graph_id else "created"
         response_data = {
             "status": "success",
@@ -439,6 +449,89 @@ async def verify_answer(request: VerifyAnswerRequest):
     except Exception as e:
         logger.error(f"Error verifying answer: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/search-graph")
+async def search_graph(
+    graph_id: str = Query(..., description="The unique identifier of the graph to search"),
+    query: str = Query(..., description="Search query string")
+):
+    """
+    Basic keyword search in the knowledge graph.
+    Searches node names and descriptions for matching terms.
+    """
+    try:
+        from helpers import search_graph_nodes
+        
+        results = search_graph_nodes(graph_id, query)
+        
+        return JSONResponse({
+            "status": "success",
+            "query": query,
+            "node_ids": results,
+            "count": len(results)
+        })
+    except Exception as e:
+        logger.error(f"Error searching graph: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/semantic-search-graph")
+async def semantic_search_graph(
+    graph_id: str = Query(..., description="The unique identifier of the graph to search"),
+    query: str = Query(..., description="Search query string"),
+    top_k: int = Query(10, description="Number of top results to return")
+):
+    """
+    Semantic search in the knowledge graph using embeddings.
+    Finds nodes by meaning similarity, not just keyword matching.
+    """
+    try:
+        from helpers import semantic_search_graph_nodes
+        
+        results = semantic_search_graph_nodes(graph_id, query, top_k)
+        
+        # Extract just the node IDs for frontend highlighting
+        node_ids = [node_id for node_id, _ in results]
+        
+        # Include similarity scores for debugging/ranking
+        detailed_results = [
+            {"node_id": node_id, "similarity": similarity}
+            for node_id, similarity in results
+        ]
+        
+        return JSONResponse({
+            "status": "success",
+            "query": query,
+            "node_ids": node_ids,
+            "detailed_results": detailed_results,
+            "count": len(node_ids)
+        })
+    except Exception as e:
+        logger.error(f"Error in semantic search: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/generate-embeddings")
+async def generate_embeddings_endpoint(
+    graph_id: str = Query(..., description="The graph ID to generate embeddings for")
+):
+    """
+    Generate and store embeddings for all nodes in a graph.
+    This should be called after PDF processing or periodically.
+    """
+    try:
+        from helpers import store_node_embeddings
+        
+        store_node_embeddings(graph_id)
+        
+        return JSONResponse({
+            "status": "success",
+            "message": f"Embeddings generated for graph {graph_id}"
+        })
+    except Exception as e:
+        logger.error(f"Error generating embeddings: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.get("/")
 async def root():
