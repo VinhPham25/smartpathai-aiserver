@@ -258,7 +258,45 @@ def remove_code_block_markers(text, language='cypher'):
     return cleaned_text
 
 
+def validate_cypher_has_node_labels(cypher_query: str) -> tuple[bool, list[str]]:
+    """
+    Validate that all CREATE/MERGE statements in the Cypher query include node labels.
+    Returns (is_valid, list_of_issues)
+    """
+    import re
+    issues = []
+    
+    # Find all CREATE or MERGE statements that create nodes
+    # Pattern: CREATE/MERGE (variable:Label {...}) or CREATE/MERGE (variable {...})
+    node_patterns = [
+        r'(?:CREATE|MERGE)\s*\(([^)]+)\)',
+    ]
+    
+    for pattern in node_patterns:
+        matches = re.finditer(pattern, cypher_query, re.IGNORECASE | re.MULTILINE)
+        for match in matches:
+            node_content = match.group(1)
+            # Check if node has a label (format: var:Label or :Label)
+            # Labels are indicated by a colon followed by alphanumeric characters
+            if not re.search(r':\w+', node_content):
+                # Check if it's a relationship pattern (has -> or <-)
+                if '->' not in node_content and '<-' not in node_content:
+                    issues.append(f"Node without label found: ({node_content})")
+    
+    return len(issues) == 0, issues
+
+
 def showGraph(graph_id):
+    """
+    Retrieve graph data for a specific graph_id.
+    This function ensures that only nodes and relationships belonging to the specified graph_id are returned.
+    """
+    if not graph_id or not graph_id.strip():
+        raise ValueError("graph_id is required and cannot be empty")
+    
+    graph_id = graph_id.strip()
+    logger.info(f"showGraph called with graph_id: {graph_id}")
+    
     driver = get_driver()
     session = driver.session()
 
@@ -276,6 +314,116 @@ def showGraph(graph_id):
         for record in nodes_result:
             node = record['n']
             element_id = record['elementId']
+            node_labels = list(node.labels)
+            
+            # Check if node has no labels - fix it in the database
+            if not node_labels:
+                node_props = dict(node)
+                inferred_label = None
+                
+                # Better inference logic based on properties and relationships
+                if 'topicID' in node_props:
+                    inferred_label = 'Topic'
+                elif 'name' in node_props:
+                    # Check relationships to better infer label
+                    rel_check = session.run("""
+                        MATCH (n)
+                        WHERE elementId(n) = $element_id
+                        OPTIONAL MATCH (n)-[r]->(other)
+                        WHERE other.graphId = $graph_id
+                        WITH n, collect(DISTINCT type(r)) as out_rel_types
+                        OPTIONAL MATCH (other)-[r2]->(n)
+                        WHERE other.graphId = $graph_id
+                        WITH n, out_rel_types, collect(DISTINCT type(r2)) as in_rel_types
+                        RETURN out_rel_types, in_rel_types
+                    """, {"element_id": element_id, "graph_id": graph_id})
+                    
+                    rel_record = rel_check.single()
+                    out_rels = rel_record["out_rel_types"] if rel_record else []
+                    in_rels = rel_record["in_rel_types"] if rel_record else []
+                    all_rels = out_rels + in_rels
+                    
+                    # Infer based on relationship types
+                    if 'HAS_DEFINITION' in all_rels or 'HAS_EXAMPLE' in all_rels:
+                        inferred_label = 'Topic'  # Topics have definitions/examples
+                    elif 'HAS_SUBTOPIC' in all_rels:
+                        inferred_label = 'Topic'  # Topics have subtopics
+                    elif any('HAS_' in rel for rel in all_rels):
+                        inferred_label = 'Topic'  # Topics have various HAS_ relationships
+                    else:
+                        inferred_label = 'Topic'  # Default for nodes with name
+                elif 'text' in node_props:
+                    # Check relationships to determine if it's Definition, Example, etc.
+                    rel_check = session.run("""
+                        MATCH (n)
+                        WHERE elementId(n) = $element_id
+                        OPTIONAL MATCH (other)-[r]->(n)
+                        WHERE other.graphId = $graph_id
+                        RETURN collect(DISTINCT type(r)) as in_rel_types
+                    """, {"element_id": element_id, "graph_id": graph_id})
+                    
+                    rel_record = rel_check.single()
+                    in_rels = rel_record["in_rel_types"] if rel_record else []
+                    
+                    if 'HAS_DEFINITION' in in_rels:
+                        inferred_label = 'Definition'
+                    elif 'HAS_EXAMPLE' in in_rels:
+                        inferred_label = 'Example'
+                    elif 'SOURCED_FROM' in in_rels:
+                        inferred_label = 'Source'
+                    elif 'APPLICATION_OF' in in_rels:
+                        inferred_label = 'Application'
+                    else:
+                        inferred_label = 'Definition'  # Default for text-only nodes
+                else:
+                    inferred_label = 'Unknown'
+                
+                if inferred_label:
+                    logger.warning(f"Node {element_id} has no labels! Properties: {list(node_props.keys())}. Fixing by adding label: {inferred_label}")
+                    
+                    # Actually fix the node in the database by adding the label
+                    # Note: We need to use string formatting for the label since Cypher doesn't support parameterized labels
+                    try:
+                        # Sanitize label to prevent injection (only allow alphanumeric and underscore)
+                        safe_label = ''.join(c for c in inferred_label if c.isalnum() or c == '_')
+                        if safe_label != inferred_label:
+                            logger.warning(f"Sanitized label from '{inferred_label}' to '{safe_label}'")
+                        
+                        fix_query = f"""
+                            MATCH (n)
+                            WHERE elementId(n) = $element_id AND n.graphId = $graph_id
+                            SET n:{safe_label}
+                            RETURN n
+                        """
+                        fix_result = session.run(fix_query, {"element_id": element_id, "graph_id": graph_id})
+                        
+                        if fix_result.single():
+                            logger.info(f"Successfully added label '{safe_label}' to node {element_id}")
+                            # Re-fetch the node to get updated labels
+                            refresh_result = session.run("""
+                                MATCH (n)
+                                WHERE elementId(n) = $element_id AND n.graphId = $graph_id
+                                RETURN labels(n) as labels
+                            """, {"element_id": element_id, "graph_id": graph_id})
+                            refresh_record = refresh_result.single()
+                            if refresh_record and refresh_record["labels"]:
+                                node_labels = list(refresh_record["labels"])
+                            else:
+                                node_labels = [safe_label]  # Fallback to what we set
+                        else:
+                            logger.warning(f"Could not fix node {element_id} - node not found or wrong graphId")
+                            node_labels = [inferred_label]  # Use inferred label for display even if fix failed
+                    except Exception as e:
+                        logger.error(f"Error fixing node {element_id}: {str(e)}")
+                        node_labels = [inferred_label]  # Use inferred label for display even if fix failed
+                else:
+                    node_labels = ['Unknown']
+                    logger.error(f"Could not infer label for node {element_id} with properties: {list(node_props.keys())}")
+            
+            # Ensure we always have at least one label - never return empty labels
+            if not node_labels or len(node_labels) == 0:
+                logger.error(f"Node {element_id} still has no labels after fix attempt! Using 'Unknown' as fallback")
+                node_labels = ['Unknown']
             
             # Use topicID if it exists (for Topic nodes), otherwise use elementId
             # This ensures consistency with question generation
@@ -283,7 +431,7 @@ def showGraph(graph_id):
             
             node_data = {
                 'id': node_id,  # Use topicID for Topic nodes, elementId for others
-                'labels': list(node.labels),  # Get node labels (Topic, Definition, etc.)
+                'labels': node_labels,  # Get node labels (Topic, Definition, etc.) - NEVER empty
                 'properties': dict(node),  # All node properties
             }
             nodes.append(node_data)
@@ -315,8 +463,21 @@ def showGraph(graph_id):
             }
             relationships.append(rel_data)
 
-        logger.info(f"Retrieved graph with {len(nodes)} nodes and {len(relationships)} relationships")
+        # Count nodes without labels for reporting
+        nodes_without_labels = [n for n in nodes if not n.get('labels') or len(n.get('labels', [])) == 0]
+        if nodes_without_labels:
+            logger.warning(f"Found {len(nodes_without_labels)} nodes without labels in graph {graph_id}")
+            for node in nodes_without_labels:
+                logger.warning(f"  - Node ID: {node.get('id')}, Properties: {list(node.get('properties', {}).keys())}")
+        
+        logger.info(f"Retrieved graph for graph_id {graph_id} with {len(nodes)} nodes and {len(relationships)} relationships")
         logger.info(f"Sample node IDs: {[n['id'] for n in nodes[:3]]}")
+        
+        # Verify all nodes belong to the correct graph_id
+        for node in nodes:
+            node_graph_id = node.get('properties', {}).get('graphId')
+            if node_graph_id != graph_id:
+                logger.warning(f"Node {node.get('id')} has graphId {node_graph_id} but expected {graph_id}")
 
         return {
             'nodes': nodes,

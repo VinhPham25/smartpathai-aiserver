@@ -12,7 +12,7 @@ from Neo4jHandler import Neo4jHandler
 from helpers import (chat_generate_cypher, classify_document_subject, chat_generate_conversation_response, generate_questions, 
                   generate_questions_with_answers, generate_langchain_questions, remove_code_block_markers, 
                   showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress, store_graph_metadata, get_graph_subject,
-                  get_user_profile_data, validate_cypher_has_node_labels)
+                  get_user_profile_data)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
@@ -152,15 +152,6 @@ async def process_pdf(
                     cypher_query = chat_generate_cypher(chunk, global_schema, graph_id, subject)
                     if cypher_query:
                         cypher_query = remove_code_block_markers(cypher_query)
-                        
-                        # Validate that all nodes have labels
-                        is_valid, issues = validate_cypher_has_node_labels(cypher_query)
-                        if not is_valid:
-                            logger.warning(f"Chunk {chunk_idx}: Cypher query contains nodes without labels:")
-                            for issue in issues:
-                                logger.warning(f"  - {issue}")
-                            # Still execute, but log the warning - the showGraph function will handle it
-                        
                         neo4j_handler.execute_cypher(cypher_query)
                         processed_chunks += 1
                         logger.info(f"Processed chunk {processed_chunks} successfully")
@@ -505,6 +496,137 @@ async def verify_answer(request: VerifyAnswerRequest):
         })
     except Exception as e:
         logger.error(f"Error verifying answer: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/fix-nodes-without-labels")
+async def fix_nodes_without_labels(graph_id: str = Query(..., description="The unique identifier of the graph to fix")):
+    """
+    Fix all nodes in a graph that don't have labels by inferring and adding appropriate labels.
+    """
+    try:
+        if not graph_id or not graph_id.strip():
+            raise HTTPException(status_code=400, detail="graph_id is required and cannot be empty")
+        
+        graph_id = graph_id.strip()
+        logger.info(f"Fixing nodes without labels for graph_id: {graph_id}")
+        
+        driver = get_driver()
+        fixed_count = 0
+        failed_count = 0
+        
+        try:
+            with driver.session() as session:
+                # Find all nodes without labels
+                result = session.run("""
+                    MATCH (n)
+                    WHERE n.graphId = $graph_id AND size(labels(n)) = 0
+                    RETURN elementId(n) as elementId, n
+                """, {"graph_id": graph_id})
+                
+                nodes_to_fix = []
+                for record in result:
+                    nodes_to_fix.append({
+                        'element_id': record['elementId'],
+                        'node': record['n'],
+                        'props': dict(record['n'])
+                    })
+                
+                logger.info(f"Found {len(nodes_to_fix)} nodes without labels")
+                
+                for node_info in nodes_to_fix:
+                    element_id = node_info['element_id']
+                    node_props = node_info['props']
+                    inferred_label = None
+                    
+                    # Infer label using same logic as showGraph
+                    if 'topicID' in node_props:
+                        inferred_label = 'Topic'
+                    elif 'name' in node_props:
+                        # Check relationships
+                        rel_check = session.run("""
+                            MATCH (n)
+                            WHERE elementId(n) = $element_id
+                            OPTIONAL MATCH (n)-[r]->(other)
+                            WHERE other.graphId = $graph_id
+                            WITH collect(DISTINCT type(r)) as out_rel_types
+                            OPTIONAL MATCH (other)-[r2]->(n)
+                            WHERE other.graphId = $graph_id
+                            WITH out_rel_types, collect(DISTINCT type(r2)) as in_rel_types
+                            RETURN out_rel_types, in_rel_types
+                        """, {"element_id": element_id, "graph_id": graph_id})
+                        
+                        rel_record = rel_check.single()
+                        out_rels = rel_record["out_rel_types"] if rel_record else []
+                        in_rels = rel_record["in_rel_types"] if rel_record else []
+                        all_rels = out_rels + in_rels
+                        
+                        if 'HAS_DEFINITION' in all_rels or 'HAS_EXAMPLE' in all_rels or 'HAS_SUBTOPIC' in all_rels:
+                            inferred_label = 'Topic'
+                        else:
+                            inferred_label = 'Topic'  # Default
+                    elif 'text' in node_props:
+                        # Check incoming relationships
+                        rel_check = session.run("""
+                            MATCH (n)
+                            WHERE elementId(n) = $element_id
+                            OPTIONAL MATCH (other)-[r]->(n)
+                            WHERE other.graphId = $graph_id
+                            RETURN collect(DISTINCT type(r)) as in_rel_types
+                        """, {"element_id": element_id, "graph_id": graph_id})
+                        
+                        rel_record = rel_check.single()
+                        in_rels = rel_record["in_rel_types"] if rel_record else []
+                        
+                        if 'HAS_DEFINITION' in in_rels:
+                            inferred_label = 'Definition'
+                        elif 'HAS_EXAMPLE' in in_rels:
+                            inferred_label = 'Example'
+                        elif 'SOURCED_FROM' in in_rels:
+                            inferred_label = 'Source'
+                        elif 'APPLICATION_OF' in in_rels:
+                            inferred_label = 'Application'
+                        else:
+                            inferred_label = 'Definition'
+                    else:
+                        inferred_label = 'Unknown'
+                    
+                    if inferred_label and inferred_label != 'Unknown':
+                        try:
+                            safe_label = ''.join(c for c in inferred_label if c.isalnum() or c == '_')
+                            fix_query = f"""
+                                MATCH (n)
+                                WHERE elementId(n) = $element_id AND n.graphId = $graph_id
+                                SET n:{safe_label}
+                                RETURN n
+                            """
+                            fix_result = session.run(fix_query, {"element_id": element_id, "graph_id": graph_id})
+                            
+                            if fix_result.single():
+                                fixed_count += 1
+                                logger.info(f"Fixed node {element_id} with label '{safe_label}'")
+                            else:
+                                failed_count += 1
+                                logger.warning(f"Could not fix node {element_id}")
+                        except Exception as e:
+                            failed_count += 1
+                            logger.error(f"Error fixing node {element_id}: {str(e)}")
+                    else:
+                        failed_count += 1
+                        logger.warning(f"Could not infer label for node {element_id}")
+        
+        finally:
+            driver.close()
+        
+        return JSONResponse({
+            "status": "success",
+            "message": f"Fixed {fixed_count} nodes, {failed_count} failed",
+            "fixed_count": fixed_count,
+            "failed_count": failed_count,
+            "graph_id": graph_id
+        })
+        
+    except Exception as e:
+        logger.error(f"Error fixing nodes without labels: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/")
