@@ -41,7 +41,153 @@ def get_schema_summary(global_schema):
     """
 
 
-def chat_generate_cypher(text, global_schema, graph_id):
+def get_graph_subject(graph_id: str) -> Optional[str]:
+    """
+    Retrieve the subject type for a graph from Neo4j metadata.
+    Returns the subject (e.g., 'math', 'science', 'english', 'history') or None if not found.
+    """
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            result = session.run("""
+                MATCH (m:GraphMetadata {graphId: $graph_id})
+                RETURN m.subject as subject
+            """, {"graph_id": graph_id})
+            
+            record = result.single()
+            if record and record["subject"]:
+                subject = record["subject"].lower()
+                logger.info(f"Retrieved subject for graph {graph_id}: {subject}")
+                return subject
+            else:
+                logger.warning(f"No subject metadata found for graph {graph_id}, using 'default'")
+                return None
+    except Exception as e:
+        logger.warning(f"Error retrieving subject for graph {graph_id}: {str(e)}, using 'default'")
+        return None
+    finally:
+        driver.close()
+
+
+def store_graph_metadata(graph_id: str, subject: str):
+    """
+    Store graph metadata (subject type) in Neo4j.
+    Creates or updates a GraphMetadata node for the graph.
+    """
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            session.run("""
+                MERGE (m:GraphMetadata {graphId: $graph_id})
+                SET m.subject = $subject
+            """, {"graph_id": graph_id, "subject": subject.lower()})
+            logger.info(f"Stored metadata for graph {graph_id}: subject={subject}")
+    except Exception as e:
+        logger.error(f"Error storing metadata for graph {graph_id}: {str(e)}")
+        raise
+    finally:
+        driver.close()
+
+
+def classify_document_subject(text: str) -> str:
+    """
+    Classify the subject type of a document based on its content.
+    Returns one of: 'math', 'science', 'english', 'history', or 'default'
+    """
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        logger.warning("OpenAI API key not found, defaulting to 'default' subject")
+        return 'default'
+    
+    openai.api_key = api_key
+    
+    # Use a small sample of text for classification (first 2000 chars)
+    sample_text = text[:2000] if len(text) > 2000 else text
+    
+    prompt = f"""
+    Analyze the following academic text and classify it into one of these subject categories:
+    - math: Mathematics, algebra, calculus, geometry, statistics, formulas, theorems, proofs
+    - science: Physics, chemistry, biology, natural sciences, experiments, theories, principles
+    - english: Literature, language arts, writing, poetry, novels, literary devices, authors
+    - history: Historical events, historical figures, past events, historical periods, historical documents
+    
+    Respond with ONLY one word: math, science, english, history, or default (if unclear).
+    
+    Text sample:
+    {sample_text}
+    """
+    
+    try:
+        response = openai.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,
+            max_tokens=10
+        )
+        
+        subject = response.choices[0].message.content.strip().lower()
+        # Validate the response
+        valid_subjects = ['math', 'science', 'english', 'history', 'default']
+        if subject not in valid_subjects:
+            logger.warning(f"Invalid subject classification '{subject}', defaulting to 'default'")
+            return 'default'
+        
+        logger.info(f"Document classified as subject: {subject}")
+        return subject
+    except Exception as e:
+        logger.error(f"Error classifying document subject: {str(e)}")
+        return 'default'
+
+
+def load_prompt_file(subject: str) -> str:
+    """
+    Load the appropriate prompt file based on subject type.
+    Returns the prompt template as a string.
+    """
+    # Map subject to filename
+    subject_map = {
+        'math': 'mathPrompt.txt',
+        'science': 'sciencePrompt.txt',
+        'english': 'englishPrompt.txt',
+        'history': 'historyPrompt.txt',
+        'default': 'basePrompt.txt'
+    }
+    
+    filename = subject_map.get(subject.lower(), 'basePrompt.txt')
+    prompt_dir = os.path.join(os.path.dirname(__file__), 'generate_cypher_prompts')
+    filepath = os.path.join(prompt_dir, filename)
+    
+    try:
+        with open(filepath, 'r', encoding='utf-8') as f:
+            prompt_template = f.read()
+        logger.info(f"Loaded prompt file: {filename} for subject: {subject}")
+        return prompt_template
+    except FileNotFoundError:
+        logger.warning(f"Prompt file not found: {filepath}, using basePrompt.txt")
+        # Fallback to basePrompt
+        base_path = os.path.join(prompt_dir, 'basePrompt.txt')
+        try:
+            with open(base_path, 'r', encoding='utf-8') as f:
+                return f.read()
+        except FileNotFoundError:
+            logger.error(f"Base prompt file not found: {base_path}")
+            raise ValueError(f"Could not load prompt file for subject: {subject}")
+    except Exception as e:
+        logger.error(f"Error loading prompt file {filepath}: {str(e)}")
+        raise
+
+
+def chat_generate_cypher(text, global_schema, graph_id, subject: Optional[str] = None):
+    """
+    Generate a Cypher query from text using subject-specific prompts.
+    
+    Args:
+        text: The text content to process
+        global_schema: The current graph schema
+        graph_id: The graph ID
+        subject: Optional subject type (math, science, english, history). 
+                 If not provided, will try to retrieve from graph metadata or classify from text.
+    """
     api_key = os.getenv('OPENAI_API_KEY')
     if not api_key:
         raise ValueError("OpenAI API key not found in environment variables")
@@ -49,55 +195,39 @@ def chat_generate_cypher(text, global_schema, graph_id):
     openai.api_key = api_key
     schema_summary = get_schema_summary(global_schema)
 
-    prompt = f"""
-    You are a helpful assistant. 
+    # Determine the subject type
+    if not subject:
+        # Try to get subject from graph metadata
+        subject = get_graph_subject(graph_id)
+        if not subject:
+            # If no metadata exists, classify from text
+            logger.info(f"No subject metadata found for graph {graph_id}, classifying from text")
+            subject = classify_document_subject(text)
+            # Store the classified subject for future use
+            try:
+                store_graph_metadata(graph_id, subject)
+            except Exception as e:
+                logger.warning(f"Could not store subject metadata: {str(e)}")
     
-    Goal: Generate a valid Cypher query for a Neo4j database from the following file about an academic subject. Extract key topics from the academic
-    subject text and represent them in the graph database.
+    # Ensure subject is not None
+    if not subject:
+        subject = 'default'
     
-    Structure: structure the graph nodes and relationships as follows:
-      - A Topic node for primary subjects that appear as independent concepts.
-      - A Definition node containing key explanations, directly linked to the relevant topic.
-      - An Example node illustrating the concept.
-      - When applicable, create Subtopic nodes only if the concept is explicitly a subset (ex. method) of a main topic
-      - When applicable, a Source node for citations or references to specific information (if any are present in the text).
-
-    Use these standardized property names for each node type:
-      - For Topic and Subtopic nodes: use 'name' property for the concept name and include a 'confidence' property initially set to 0.5
-      - For Topic nodes: must also include 'topicID' property set to apoc.create.uuid()
-      - For Definition nodes: use 'text' property for the explanation text
-      - For Example nodes: use 'text' property for the example text
-      - For Source nodes: use 'text' property for the reference text
-
-    Connect them using the below when applicable:
-      - HAS_DEFINITION should link the main topic or subtopics to their definitions.
-      - HAS_EXAMPLE should link main topic or subtopics to their relevant examples.
-      - PREREQUISITE_OF should link topics that are prerequisites for understanding other topics. The direction should point from prerequisite to dependent topic.
-      - SOURCED_FROM should link any node to its source reference.
-      - LEADS_TO should link nodes in a cause and effect relationship, pointing from cause to effect. 
-      - APPLICATION_OF should link a topic to a subtopic that represents the topic's practical application.
+    # Load the appropriate prompt file
+    try:
+        prompt_template = load_prompt_file(subject)
+    except Exception as e:
+        logger.error(f"Error loading prompt file for subject '{subject}': {str(e)}, using default")
+        prompt_template = load_prompt_file('default')
     
-    IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.
-    This is critical for separating different graphs in the database.
-
-    IMPORTANT: For each Topic node, you MUST include 'topicID: apoc.create.uuid()' as a property.
-    Example: CREATE (t:Topic {{name: "Machine Learning", graphId: "{graph_id}", topicID: apoc.create.uuid(), confidence: 0.5}})
-
-    Output: Output only the raw Cypher query and make sure to have the metadata in each node based on the given text as flat text properties. 
+    # Format the prompt template with graph_id, schema_summary, and text
+    # The prompt templates use {graph_id}, {schema_summary}, and {text} as placeholders
+    prompt = prompt_template.format(
+        graph_id=graph_id,
+        schema_summary=schema_summary,
+        text=text
+    )
     
-    Rules:
-    - Use MERGE statements to "add" nodes nodes and avoid making duplicate nodes.
-    - Ensure all nodes and relationships include the 'graphId' property with the provided graph_id.
-    - All nodes should connect to another node via at least one relationship. Do not create isolated nodes
-    - Only create Subtopic nodes for concepts that are explicitly subtopics of main topics.
-    - Do not create duplicate nodes; if a concept already exists as a Topic, do not create it again as a Subtopic.
-    - Do not include any explanations or apologies in your responses.
-
-    Previous generated cypher queries:
-    {schema_summary}
-
-    Text: {text}
-    """
     try:
         response = openai.chat.completions.create(
             model="gpt-4o",

@@ -43,7 +43,8 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 @app.post("/process-pdf")
 async def process_pdf(
     file: UploadFile,
-    graph_id: str = Query(None, description="Optional graph ID to update. If not provided, a new graph will be created.")
+    graph_id: str = Query(None, description="Optional graph ID to update. If not provided, a new graph will be created."),
+    subject: Optional[str] = Query(None, description="Optional subject type: 'math', 'science', 'english', 'history'. If not provided, will be classified from text.")
 ):
     file_path = None
     try:
@@ -105,6 +106,17 @@ async def process_pdf(
             graph_id = str(uuid.uuid4())
             logger.info(f"Generated new graph_id: {graph_id}")
         
+        # Handle subject classification and storage (after graph_id is determined)
+        from helpers import classify_document_subject, store_graph_metadata
+        if subject:
+            # Normalize subject to lowercase
+            subject = subject.lower()
+            # Validate subject
+            valid_subjects = ['math', 'science', 'english', 'history', 'default']
+            if subject not in valid_subjects:
+                logger.warning(f"Invalid subject '{subject}', will classify from text")
+                subject = None
+        
         # Save uploaded file
         file_path = os.path.join(UPLOAD_DIR, file.filename)
         logger.info(f"Saving file to: {file_path}")
@@ -120,6 +132,19 @@ async def process_pdf(
         except Exception as e:
             logger.error(f"Error parsing PDF: {str(e)}")
             raise ValueError(f"Error parsing PDF: {str(e)}")
+
+        # If subject not provided, classify from text
+        if not subject:
+            logger.info("Classifying subject from text content")
+            subject = classify_document_subject(text_content)
+        
+        # Store subject metadata if we have a subject
+        if subject:
+            try:
+                store_graph_metadata(graph_id, subject)
+                logger.info(f"Stored subject metadata: {subject} for graph {graph_id}")
+            except Exception as e:
+                logger.warning(f"Could not store subject metadata: {str(e)}")
 
         # Split text into chunks
         text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=150)
@@ -138,8 +163,8 @@ async def process_pdf(
 
             for chunk_idx, chunk in enumerate(batch, start=i):
                 try:
-                    # Generate and execute Cypher query with graph_id
-                    cypher_query = chat_generate_cypher(chunk, global_schema, graph_id)
+                    # Generate and execute Cypher query with graph_id and subject
+                    cypher_query = chat_generate_cypher(chunk, global_schema, graph_id, subject=subject)
                     if cypher_query:
                         cypher_query = remove_code_block_markers(cypher_query)
                         neo4j_handler.execute_cypher(cypher_query)
@@ -298,13 +323,38 @@ async def chat(
 async def view_graph(graph_id: str = Query(..., description="The unique identifier of the graph to view")):
     try:
         graph = showGraph(graph_id)
+        # Get subject metadata for the graph
+        from helpers import get_graph_subject
+        subject = get_graph_subject(graph_id) or 'default'
+        
         return JSONResponse({
             "status": "success",
             "graph": graph,
-            "graph_id": graph_id
+            "graph_id": graph_id,
+            "subject": subject
         })
     except Exception as e:
         logger.error(f"Error viewing graph: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/graph-subject")
+async def get_graph_subject_endpoint(graph_id: str = Query(..., description="The unique identifier of the graph")):
+    """
+    Get the subject type for a graph.
+    Returns the subject (math, science, english, history, or default) which can be used
+    by the frontend to determine node color mappings.
+    """
+    try:
+        from helpers import get_graph_subject
+        subject = get_graph_subject(graph_id) or 'default'
+        
+        return JSONResponse({
+            "status": "success",
+            "graph_id": graph_id,
+            "subject": subject
+        })
+    except Exception as e:
+        logger.error(f"Error getting graph subject: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/search-graph")
