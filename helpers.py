@@ -100,7 +100,7 @@ def chat_generate_cypher(text, global_schema, graph_id):
     """
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-4o",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -112,20 +112,126 @@ def chat_generate_cypher(text, global_schema, graph_id):
         logger.error(f"Error generating Cypher query: {str(e)}")
         raise  # Re-raise the exception to handle it in the API
 
+def get_relevant_graph_context(graph_id: str, user_query: str, max_nodes: int = 20) -> str:
+    """
+    Get relevant graph context based on user query using semantic search.
+    Returns a concise string representation of relevant nodes and their relationships.
+    """
+    driver = get_driver()
+    try:
+        # Use semantic search to find relevant nodes
+        relevant_nodes = semantic_search_graph_nodes(graph_id, user_query, top_k=max_nodes)
+        
+        if not relevant_nodes:
+            # Fallback to keyword search if semantic search fails
+            node_ids = search_graph_nodes(graph_id, user_query)
+            if not node_ids:
+                return "No relevant information found in the knowledge graph."
+            relevant_nodes = [(node_id, 0.0) for node_id in node_ids[:max_nodes]]
+        
+        # Get detailed information for relevant nodes
+        node_ids_list = [node_id for node_id, _ in relevant_nodes]
+        
+        with driver.session() as session:
+            # Fetch nodes with their relationships and related data
+            result = session.run("""
+                MATCH (n)
+                WHERE elementId(n) IN $node_ids
+                AND n.graphId = $graph_id
+                WITH n, labels(n) as node_labels
+                // Get related definitions
+                OPTIONAL MATCH (n)-[:HAS_DEFINITION]->(d:Definition)
+                WHERE d.graphId = $graph_id
+                WITH n, node_labels, collect(DISTINCT d.text) as definitions
+                // Get related examples
+                OPTIONAL MATCH (n)-[:HAS_EXAMPLE]->(e:Example)
+                WHERE e.graphId = $graph_id
+                WITH n, node_labels, definitions, collect(DISTINCT e.text) as examples
+                // Get related subtopics
+                OPTIONAL MATCH (n)-[:HAS_SUBTOPIC]->(s:Subtopic)
+                WHERE s.graphId = $graph_id
+                WITH n, node_labels, definitions, examples, collect(DISTINCT s.name) as subtopics
+                // Get connected topics
+                OPTIONAL MATCH (n)-[r]-(connected)
+                WHERE connected.graphId = $graph_id
+                WITH n, node_labels, definitions, examples, subtopics, 
+                     collect(DISTINCT {type: type(r), target: COALESCE(connected.name, connected.text, 'Unknown')}) as connections
+                RETURN {
+                    name: COALESCE(n.name, n.text, 'Unnamed'),
+                    labels: node_labels,
+                    text: n.text,
+                    definitions: definitions,
+                    examples: examples,
+                    subtopics: subtopics,
+                    connections: connections[0..5]  // Limit connections to avoid too much data
+                } as node_info
+                LIMIT $max_nodes
+            """, {"node_ids": node_ids_list, "graph_id": graph_id, "max_nodes": max_nodes})
+            
+            context_parts = []
+            for record in result:
+                node_info = record["node_info"]
+                node_type = ", ".join(node_info.get("labels", []))
+                name = node_info.get("name", "Unnamed")
+                text = node_info.get("text", "")
+                definitions = node_info.get("definitions", [])
+                examples = node_info.get("examples", [])
+                subtopics = node_info.get("subtopics", [])
+                connections = node_info.get("connections", [])
+                
+                # Build concise representation
+                node_str = f"{node_type}: {name}"
+                if text and text != name:
+                    # Limit text length
+                    text_preview = text[:200] + "..." if len(text) > 200 else text
+                    node_str += f"\n  Content: {text_preview}"
+                if definitions:
+                    defs_str = "; ".join(definitions[:2])  # Limit to 2 definitions
+                    if len(definitions) > 2:
+                        defs_str += "..."
+                    node_str += f"\n  Definitions: {defs_str}"
+                if examples:
+                    ex_str = "; ".join(examples[:2])  # Limit to 2 examples
+                    if len(examples) > 2:
+                        ex_str += "..."
+                    node_str += f"\n  Examples: {ex_str}"
+                if subtopics:
+                    node_str += f"\n  Subtopics: {', '.join(subtopics[:3])}"
+                if connections:
+                    conn_str = ", ".join([f"{c['type']} -> {c['target']}" for c in connections[:3]])
+                    node_str += f"\n  Related: {conn_str}"
+                
+                context_parts.append(node_str)
+            
+            return "\n\n".join(context_parts) if context_parts else "No relevant information found in the knowledge graph."
+            
+    except Exception as e:
+        logger.error(f"Error getting relevant graph context: {str(e)}")
+        # Fallback to empty context
+        return "Unable to retrieve graph context."
+    finally:
+        driver.close()
+
+
 def chat_generate_conversation_response(user_prompt, graph_id):
     api_key = os.getenv('OPENAI_API_KEY')
     if not api_key:
         raise ValueError("OpenAI API key not found in environment variables")
         
     openai.api_key = api_key
-    graph_status = showGraph(graph_id)
+    
+    # Get only relevant graph context instead of entire graph
+    try:
+        graph_context = get_relevant_graph_context(graph_id, user_prompt, max_nodes=15)
+    except Exception as e:
+        logger.warning(f"Error getting relevant context, using minimal context: {str(e)}")
+        graph_context = "Graph context unavailable."
 
     prompt = f"""
     You are a helpful learning assistant. 
     
-    Goal: Generate a natural language text response valid to a user's question or statement referring to an academic subject. Analyze the current graph database
-    for nodes that are relevant to the user's input. From these nodes, scan the graph to find relationships that lead into and out of these nodes.
-    Extract key concepts, summaries, and topics to best answer the user's prompt. Formulate your response based on the graph status and the user's input.
+    Goal: Generate a natural language text response valid to a user's question or statement referring to an academic subject. Analyze the relevant graph information
+    provided below to answer the user's question. Use the information from the graph to provide accurate and helpful responses.
     
     Structure: structure the output as one or multiple paragraphs of text that directly address the user's prompt.
       - Answer the question directly in one or more paragraphs.
@@ -140,18 +246,19 @@ def chat_generate_conversation_response(user_prompt, graph_id):
     Output: Output only the paragraphs that directly answer the user's question. Format the output in conversational english to help the user understand.
     
     Rules:
-    - The output paragraphs must be relevant to the user's prompt and based on the graph content.
-    - Use information only from the graph status provided.
+    - The output paragraphs must be relevant to the user's prompt and based on the graph content provided.
+    - Use information only from the graph context provided below.
     - Ensure clarity and coherence in the response.
 
-    Current Graph Status: {graph_status}
+    Relevant Graph Information:
+    {graph_context}
 
     User Prompt: {user_prompt}
     """
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-4o-mini",  # Using gpt-4o-mini for higher rate limits and lower cost
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -274,7 +381,7 @@ async def verify_user_answer(question: str, user_answer: str, correct_answer: st
 
     try:
         completion = await client.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-4o",
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
         )
@@ -651,7 +758,7 @@ def get_single_node_context(session, graph_id: str, used_nodes: set, confidence_
 
     # Always provide at least the node name/text as context
     context_text = "\n".join(section) if section else f"{node_type}: {node_name}"
-    
+
     return {
         "topic_name": node_name,  # Keep for compatibility
         "node_name": node_name,
@@ -731,7 +838,7 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
     driver = get_driver()
     try:
         with driver.session() as session:
-            llm = ChatOpenAI(temperature=0.7, model="gpt-4o-mini")
+            llm = ChatOpenAI(temperature=0.7, model="gpt-4o")
             used_topics = set()
             questions = []
             attempts = 0

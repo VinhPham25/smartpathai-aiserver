@@ -247,6 +247,52 @@ async def generate_conversation_response(
             }
         )
 
+@app.post("/chat")
+async def chat(
+    user_input: str = Query(..., description="The user's question or prompt for the assistant."),
+    graph_id: str = Query(..., description="The unique identifier of the graph to use for context.")
+):
+    """
+    Chat endpoint - alias for /generate-conversation-response
+    This endpoint is provided for frontend compatibility.
+    """
+    try:
+        # Validate graph_id exists
+        uri = os.getenv("NEO4J_URI")
+        username = os.getenv("NEO4J_USERNAME")
+        password = os.getenv("NEO4J_PASSWORD")
+        if not all([uri, username, password]):
+            raise ValueError("Missing Neo4j credentials in environment variables")
+        neo4j_handler = Neo4jHandler(uri, username, password)
+        with neo4j_handler.driver.session() as session:
+            result = session.run(
+                """
+                MATCH (n) WHERE n.graphId = $graph_id RETURN count(n) as node_count
+                """, {"graph_id": graph_id}
+            )
+            record = result.single()
+            if not record or record["node_count"] == 0:
+                raise ValueError(f"Graph with ID {graph_id} not found")
+        neo4j_handler.close()
+
+        # Call the LLM-powered conversation response generator
+        response = chat_generate_conversation_response(user_input, graph_id)
+        return JSONResponse({
+            "status": "success",
+            "message": response,
+            "graph_id": graph_id
+        })
+    except Exception as e:
+        logger.error(f"Error generating chat response: {str(e)}")
+        return JSONResponse(
+            status_code=500,
+            content={
+                "status": "error",
+                "detail": str(e),
+                "type": type(e).__name__
+            }
+        )
+
 
 @app.get("/view-graph")
 async def view_graph(graph_id: str = Query(..., description="The unique identifier of the graph to view")):
