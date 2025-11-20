@@ -612,35 +612,35 @@ def get_random_question_with_answer(session, existing_questions, graph_id):
             query = """
             MATCH (t:Topic)-[:HAS_DEFINITION]->(d:Definition)
             WHERE t.graphId = $graph_id AND d.graphId = $graph_id
-            WITH t.name AS topic, d.text AS definition, rand() AS r
+            WITH t.name AS topic, COALESCE(t.topicID, elementId(t)) AS topicId, d.text AS definition, rand() AS r
             ORDER BY r LIMIT 1
-            RETURN topic, definition
+            RETURN topic, topicId, definition
             """
         elif rel == "HAS_EXAMPLE":
             query = """
             MATCH (t:Topic)-[:HAS_EXAMPLE]->(e:Example)
             WHERE t.graphId = $graph_id AND e.graphId = $graph_id
-            WITH t.name AS topic, e.text AS example, rand() AS r
+            WITH t.name AS topic, COALESCE(t.topicID, elementId(t)) AS topicId, e.text AS example, rand() AS r
             ORDER BY r LIMIT 1
-            RETURN topic, example
+            RETURN topic, topicId, example
             """
         elif rel == "HAS_SUBTOPIC":
             query = """
             MATCH (t:Topic)-[:HAS_SUBTOPIC]->(st:Subtopic)
             WHERE t.graphId = $graph_id AND st.graphId = $graph_id
-            WITH t.name AS topic, st.name AS subtopic, rand() AS r
+            WITH t.name AS topic, COALESCE(t.topicID, elementId(t)) AS topicId, st.name AS subtopic, rand() AS r
             ORDER BY r LIMIT 1
-            RETURN topic, subtopic
+            RETURN topic, topicId, subtopic
             """
         else:
             continue
 
         result = session.run(query, {"graph_id": graph_id}).values()
         if result:
-            topic, detail = result[0]
+            topic, topic_id, detail = result[0]
             question = RELATION_QUESTIONS[rel](topic, detail)
             if question not in existing_questions:
-                return (question, detail)  # include answer
+                return (question, detail, topic_id)  # include answer and topic_id (or elementId as fallback)
 
     return None
 
@@ -649,21 +649,39 @@ def generate_questions_with_answers(graph_id):
     driver = get_driver()
     try:
         with driver.session() as session:
-            qa_pairs = set()
-            while len(qa_pairs) < 5:
-                pair = get_random_question_with_answer(session, {q for q, _ in qa_pairs}, graph_id)
-                if pair:
-                    qa_pairs.add(pair)
+            questions = []
+            existing_questions = set()
+            while len(questions) < 5:
+                result = get_random_question_with_answer(session, existing_questions, graph_id)
+                if result:
+                    question_text, answer, topic_id = result
+                    existing_questions.add(question_text)
+                    
+                    # Create a proper question object with conceptId
+                    question_obj = {
+                        "kind": "question",
+                        "format": "open_ended",  # Legacy questions are open-ended
+                        "id": str(uuid4()),
+                        "text": question_text,
+                        "correct_answer": answer,
+                        "explanation": "",
+                        "topic_id": topic_id,
+                        "conceptId": topic_id,  # Add conceptId for frontend compatibility
+                        "concept_id": topic_id,  # Add concept_id as alternative
+                        "difficulty": "medium"
+                    }
+                    questions.append(question_obj)
                 else:
                     break
-            return list(qa_pairs)
+            return questions
     finally:
         driver.close()
 
 
 def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
     """
-    Fetches a user's confidence scores for all topics in a given graph.
+    Fetches a user's confidence scores for all nodes (topics and concepts) in a given graph.
+    Returns a dict mapping concept_id (topicID or elementId) to confidence score.
     """
     if not user_id:
         return {}
@@ -672,12 +690,12 @@ def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
     try:
         with driver.session() as session:
             result = session.run("""
-                MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(t:Topic)
-                WHERE t.graphId = $graph_id
-                RETURN t.topicID as topicId, r.confidenceScore as score
+                MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
+                WHERE n.graphId = $graph_id
+                RETURN COALESCE(n.topicID, elementId(n)) as conceptId, r.confidenceScore as score
             """, {"user_id": user_id, "graph_id": graph_id})
 
-            progress_dict = {record["topicId"]: record["score"] for record in result}
+            progress_dict = {record["conceptId"]: record["score"] for record in result}
             logger.info(f"Fetched progress for user {user_id} on graph {graph_id}: {len(progress_dict)} topics found.")
             return progress_dict
     except Exception as e:
@@ -690,6 +708,7 @@ def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
 async def update_confidence_score(user_id: str, concept_id: str, is_correct: bool, is_retry: bool):
     """
     Updates the confidence score for a user on a specific concept.
+    Handles both topicID (for Topic nodes) and elementId (for other nodes).
     """
     if not user_id or not concept_id:
         logger.warning("Skipping confidence score update: missing user_id or concept_id.")
@@ -698,17 +717,39 @@ async def update_confidence_score(user_id: str, concept_id: str, is_correct: boo
     driver = get_driver()
     try:
         with driver.session() as session:
-            # Find the current progress or create a new one
-            result = session.run("""
-                MERGE (u:User {id: $user_id})
-                MERGE (t:Topic {topicID: $concept_id})
-                MERGE (u)-[r:HAS_PROGRESS]->(t)
-                ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
-                ON MATCH SET r.updatedAt = timestamp()
-                RETURN r.confidenceScore as score
-            """, {"user_id": user_id, "concept_id": concept_id})
+            # Check if concept_id looks like an elementId (contains colons like "4:uuid:123")
+            is_element_id = ':' in concept_id
+            
+            if is_element_id:
+                # Use elementId to find the node
+                # First, find or create the node's progress tracking
+                result = session.run("""
+                    MERGE (u:User {id: $user_id})
+                    WITH u
+                    MATCH (n)
+                    WHERE elementId(n) = $concept_id
+                    MERGE (u)-[r:HAS_PROGRESS]->(n)
+                    ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
+                    ON MATCH SET r.updatedAt = timestamp()
+                    RETURN r.confidenceScore as score
+                """, {"user_id": user_id, "concept_id": concept_id})
+            else:
+                # Use topicID to find/create Topic node
+                result = session.run("""
+                    MERGE (u:User {id: $user_id})
+                    MERGE (t:Topic {topicID: $concept_id})
+                    MERGE (u)-[r:HAS_PROGRESS]->(t)
+                    ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
+                    ON MATCH SET r.updatedAt = timestamp()
+                    RETURN r.confidenceScore as score
+                """, {"user_id": user_id, "concept_id": concept_id})
 
-            current_score = result.single()["score"]
+            record = result.single()
+            if not record:
+                logger.error(f"Could not find/create node for concept_id: {concept_id}")
+                return
+                
+            current_score = record["score"]
 
             # Update score
             if is_correct:
@@ -720,10 +761,17 @@ async def update_confidence_score(user_id: str, concept_id: str, is_correct: boo
             new_score = max(0, min(1, current_score))
 
             # Save the new score
-            session.run("""
-                MATCH (:User {id: $user_id})-[r:HAS_PROGRESS]->(:Topic {topicID: $concept_id})
-                SET r.confidenceScore = $new_score
-            """, {"user_id": user_id, "concept_id": concept_id, "new_score": new_score})
+            if is_element_id:
+                session.run("""
+                    MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
+                    WHERE elementId(n) = $concept_id
+                    SET r.confidenceScore = $new_score
+                """, {"user_id": user_id, "concept_id": concept_id, "new_score": new_score})
+            else:
+                session.run("""
+                    MATCH (:User {id: $user_id})-[r:HAS_PROGRESS]->(:Topic {topicID: $concept_id})
+                    SET r.confidenceScore = $new_score
+                """, {"user_id": user_id, "concept_id": concept_id, "new_score": new_score})
 
             logger.info(f"Updated confidence for user {user_id} on concept {concept_id} to {new_score}")
 
@@ -889,11 +937,20 @@ def get_single_node_context(session, graph_id: str, used_nodes: set, confidence_
     # Always provide at least the node name/text as context
     context_text = "\n".join(section) if section else f"{node_type}: {node_name}"
 
+    # Get node_id (elementId) which is always available as a unique identifier
+    node_id = info.get("node_id")
+    
+    # If topic_id is None (non-Topic nodes), use node_id as the conceptId
+    # This ensures all nodes have a consistent identifier for confidence tracking
+    concept_id = topic_id if topic_id else node_id
+    
     return {
         "topic_name": node_name,  # Keep for compatibility
         "node_name": node_name,
         "node_type": node_type,
         "topic_id": topic_id,  # May be None for non-topic nodes
+        "node_id": node_id,  # Always available - element ID from Neo4j
+        "concept_id": concept_id,  # The ID to use for confidence tracking
         "context": context_text,
         "exposure_count": info.get("exposure_count", 0),
         "confidence_score": confidence,
@@ -1272,6 +1329,10 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
                         # Open-ended questions don't need formatting, just use as-is
                         pass
 
+                    # Get the concept_id for confidence tracking
+                    # This is either the topicID (for Topic nodes) or elementId (for other nodes)
+                    concept_id = topic_data.get("concept_id")
+                    
                     questions.append({
                         "kind": "question",
                         "format": q["type"],
@@ -1280,6 +1341,9 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
                         "correct_answer": q["correct_answer"],
                         "explanation": q["explanation"],
                         "topic_id": topic_data.get("topic_id"),  # May be None for non-topic nodes
+                        "conceptId": concept_id,  # Use for confidence tracking
+                        "concept_id": concept_id,  # Alternative field name
+                        "node_type": topic_data.get("node_type"),  # Include node type for frontend
                         "difficulty": difficulty
                     })
 
