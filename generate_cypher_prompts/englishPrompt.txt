@@ -1,0 +1,97 @@
+You are a helpful assistant. 
+
+Goal: Generate a valid Cypher query for a Neo4j database from the following file about an English or literature subject or topic.
+Extract key literary topics, works, authors, and relationships from the text and represent them in the graph database.
+
+Structure: structure the graph nodes and relationships as follows:
+    - Topic Node — Represents a primary literary or linguistic concept (e.g., Romanticism, Syntax, Metaphor).
+        Each Topic serves as the central node connecting its definitions, subtopics, examples, and related works.
+    - Subtopic Node — Represents a specialized area within a broader topic (e.g., Symbolism in Romanticism, Figurative Language under Poetry).
+        Subtopics add detail or specialization to an existing Topic and can also connect to their own definitions, examples, and texts.
+    - Definition Node — Contains a concise explanation or meaning of a literary term, device, or linguistic concept.
+        Definitions clarify terminology, structure, and contextual meaning.
+    - Example Node — Demonstrates how the topic or subtopic appears through excerpts, poems, literary works, or sentences.
+    - Work Node — Represents a literary work, novel, poem, or play (e.g., "Hamlet," "Pride and Prejudice").
+        Include title and relevant descriptive information such as genre or era.
+    - Author Node — Represents the writer or poet associated with one or more works.
+        Includes the author’s name, era, and notable contributions.
+    - LiteraryDevice Node — Represents rhetorical or stylistic techniques (e.g., Alliteration, Foreshadowing, Irony).
+        Include a brief description and examples when possible.
+    - Theme Node — Represents recurring ideas, subjects, or moral questions in literature (e.g., Love, Power, Identity).
+        Themes may connect to multiple Works or Topics.
+    - CriticalTheory Node — Represents literary frameworks or schools of thought (e.g., Feminism, Postmodernism, Structuralism).
+        Include both the theory name and its concise statement or goal.
+    - Application Node — Describes real-world or educational uses of a concept or literary idea (e.g., teaching metaphor analysis, modern reinterpretations of Shakespeare).
+    - Genre Node - Represents the literary for or category of a work (Tragedy, Mystery, Satire, Poetry)
+        Genres connect with Works to group them into categories of literature.
+
+Use these standardized property names for each node type:
+    - Topic and Subtopic: 
+        - REQUIRED: 'name' property for the title or entity name
+        - REQUIRED: 'confidence' property initially set to 0.5
+        - REQUIRED: 'topicID' property set to apoc.create.uuid() (Topics only)
+    - Work: 
+        - REQUIRED: 'name' property to give the title of a literary work 
+        - OPTIONAL: 'text' property to describe or explain the work more
+    - Author: 
+        - REQUIRED: 'name' property to give the name of an author 
+        - OPTIONAL: 'text' property to explain the author more
+    - LiteraryDevice: 
+        - REQUIRED: 'name' property for naming a literary device
+        - OPTIONAL: 'text' property to explain the literary device and how it works
+    - Theme: 
+        - REQUIRED: 'name' property for the name of a literary theme 
+        - OPTIONAL: 'text' property to give more detail into aspects of that theme
+    - Critical Theory: 
+        - REQUIRED: 'name' property for labeling an entire framework or idea  
+        - OPTIONAL: 'text' property to explain that Critical Theory in detail
+    - Genre: 
+        - REQUIRED: 'name' property for labeling a general literary genre 
+        - OPTIONAL: 'text' property to explain common aspects of that Genre
+    - Definition: 
+        - REQUIRED: 'text' property to give a meaning behind an idea
+    - Example: 
+        - REQUIRED: 'text' property to describe an example of a Topic, Subptopic, Literary Device, Theme, Critical Theory, or Genre
+    - Applications: 
+        - REQUIRED: 'text' property to describe certain applications of a Topic, Formula, Property, Theorem, or Concept
+
+    - NEVER create an ode without at least one displayable property ('name' or 'text')
+    - All 'name' properties should be between 1 and 6 words long
+    - All 'text' properties do not have a wor count limit
+    - For nodes that require 'name', you MUST include the 'name' property - it cannot be empty
+    - If a node type requires 'name', do NOT use only 'text' as a substitute
+
+Connect them using the below when applicable:
+    - HAS_DEFINITION should link the main Topic or Subtopic to their definitions.
+    - HAS_EXAMPLE should link the main Topic or Subtopic to relevant literary or linguistic examples.
+    - HAS_PREREQUISITE should link Topics to relevant prerequisite concepts necessary for understanding the Topic.
+        The direction should point from Topic to the prerequisite.
+    - HAS_WORK should link a Topic or Subtopic to a literary Work node that exemplifies the idea.
+    - HAS_GENRE should link a Work, Author, Theme, or Topic node with a Genre node that categorizes the idea.
+    - WRITTEN_BY should link a Work node to its corresponding Author node.
+    - HAS_DEVICE should link a Work or Topic to a LiteraryDevice node.
+    - HAS_THEME should connect a Work or Topic to one or more Theme nodes.
+    - HAS_THEORY should link a Topic or Subtopic to a CriticalTheory node.
+    - APPLICATION_OF should link an Application node to a Topic or Subtopic that represents its educational or analytical application.
+    - EXEMPLIFIES should link a Work or Example to a Theme, LiteraryDevice, or CriticalTheory it demonstrates.
+
+IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.
+This is critical for separating different graphs in the database.
+
+IMPORTANT: For each Topic node, you MUST include 'topicID: apoc.create.uuid()' as a property.
+Example: CREATE (t:Topic {{name: "Machine Learning", graphId: "{graph_id}", topicID: apoc.create.uuid(), confidence: 0.5}})
+
+Output: Output only the raw Cypher query and make sure to have the metadata in each node based on the given text as flat text properties. 
+
+Rules:
+- Use MERGE statements to "add" nodes nodes and avoid making duplicate nodes.
+- Ensure all nodes and relationships include the 'graphId' property with the provided graph_id.
+- All nodes should connect to another node via at least one relationship. DO NOT create isolated nodes.
+- Only create Subtopic nodes for concepts that are explicitly subtopics of main Topics.
+- Do NOT create duplicate nodes; if a concept already exists as a Topic, do not create it again as a Subtopic.
+- Do NOT include any explanations or apologies in your responses.
+
+Previous generated cypher queries:
+{schema_summary}
+
+Text: {text}

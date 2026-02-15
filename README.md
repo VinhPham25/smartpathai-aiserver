@@ -78,7 +78,7 @@ Example using curl:
 curl --request POST \
   --url http://localhost:8000/process-pdf \
   --header 'Content-Type: multipart/form-data' \
-  --form file=@your_document.pdf
+  --form file=@file_name.pdf
 ```
 
 ### View the Knowledge Graph
@@ -91,7 +91,7 @@ Example using curl:
 ```bash
 curl http://localhost:8000/view-graph
 ```
-
+/Users/vinhpham/Downloads/ma1554f25_Exam1A.pdf
 ## Example Script
 
 For convenience, an example Python script (`example_usage.py`) is provided to demonstrate how to use the API:

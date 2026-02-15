@@ -1,16 +1,23 @@
 import random
 import os
+import json
 import openai
 import logging
-from typing import Dict, List, Union, Tuple
+from typing import Dict, List, Union, Tuple, Optional
+import numpy as np
+from uuid import uuid4
 from neo4j import GraphDatabase
 from dotenv import load_dotenv
+from langchain.prompts import ChatPromptTemplate
+from langchain_openai import ChatOpenAI
 
 from Neo4jHandler import Neo4jHandler
 
 load_dotenv(".env")
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
 def update_schema(cypher_query, global_schema):
     """ Extracts node labels and relationship types from a Cypher query to update the schema. """
     # Extract node labels
@@ -20,6 +27,7 @@ def update_schema(cypher_query, global_schema):
     # Extract relationships
     rel_types = {rel.strip("[]") for rel in cypher_query.split() if rel.startswith("[") and ":" in rel}
     global_schema["relationships"].update(rel_types)
+
 
 def get_schema_summary(global_schema):
     """ Generates a summary of the discovered schema to provide to GPT. """
@@ -32,52 +40,197 @@ def get_schema_summary(global_schema):
     - Relationships: {relationships}
     """
 
-def chat_generate_cypher(text, global_schema, graph_id):
+
+def get_graph_subject(graph_id: str) -> Optional[str]:
+    """
+    Retrieve the subject type for a graph from Neo4j metadata.
+    Returns the subject (e.g., 'math', 'science', 'english', 'history') or None if not found.
+    """
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            result = session.run("""
+                MATCH (m:GraphMetadata {graphId: $graph_id})
+                RETURN m.subject as subject
+            """, {"graph_id": graph_id})
+            
+            record = result.single()
+            if record and record["subject"]:
+                subject = record["subject"].lower()
+                logger.info(f"Retrieved subject for graph {graph_id}: {subject}")
+                return subject
+            else:
+                logger.warning(f"No subject metadata found for graph {graph_id}, using 'default'")
+                return None
+    except Exception as e:
+        logger.warning(f"Error retrieving subject for graph {graph_id}: {str(e)}, using 'default'")
+        return None
+    finally:
+        driver.close()
+
+
+def store_graph_metadata(graph_id: str, subject: str):
+    """
+    Store graph metadata (subject type) in Neo4j.
+    Creates or updates a GraphMetadata node for the graph.
+    """
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            session.run("""
+                MERGE (m:GraphMetadata {graphId: $graph_id})
+                SET m.subject = $subject
+            """, {"graph_id": graph_id, "subject": subject.lower()})
+            logger.info(f"Stored metadata for graph {graph_id}: subject={subject}")
+    except Exception as e:
+        logger.error(f"Error storing metadata for graph {graph_id}: {str(e)}")
+        raise
+    finally:
+        driver.close()
+
+
+def classify_document_subject(text: str) -> str:
+    """
+    Classify the subject type of a document based on its content.
+    Returns one of: 'math', 'science', 'english', 'history', or 'default'
+    """
     api_key = os.getenv('OPENAI_API_KEY')
     if not api_key:
-        raise ValueError("OpenAI API key not found in environment variables")
-        
-    openai.api_key = api_key
-    schema_summary = get_schema_summary(global_schema)
-
-    prompt = f"""
-    You are a helpful assistant. Generate a valid Cypher query for a Neo4j database
-    from the following academic textbook text. Extract key topics from the academic
-    textbook text and structure them as follows:
-      - A Topic node for primary subjects that appear as independent concepts.
-      - A Definition node containing key explanations, directly linked to the relevant topic.
-      - An Example node illustrating the concept.
-      - When applicable, Subtopic nodes only if the concept is explicitly a subset (ex. method) of a main topic
-
-    Use these standardized property names for each node type:
-      - For Topic and Subtopic nodes: use 'name' property for the concept name
-      - For Definition nodes: use 'text' property for the explanation text
-      - For Example nodes: use 'text' property for the example text
-
-    Connect them using the below when applicable:
-      - HAS_DEFINITION should link the main topic or subtopics to their definitions.
-      - HAS_SUBTOPIC should link the main topic to any relevant subtopics.
-      - HAS_EXAMPLE should link main topic or subtopics to their relevant examples.
+        logger.warning("OpenAI API key not found, defaulting to 'default' subject")
+        return 'default'
     
-    IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.
-    This is critical for separating different graphs in the database.
-
-    Output only the raw Cypher query and make sure to have the metadata in each node
-    based on the given text as flat text properties. Do not create duplicate nodes—if a concept already exists as a Topic,
-    do not create it again as a Subtopic.
-
-    Previous generated cypher queries:
-    {schema_summary}
-
-    Note: Do not include any explanations or apologies in your responses. Also do
-    not duplicate any existing nodes.
-
-    Text: {text}
+    openai.api_key = api_key
+    
+    # Use a small sample of text for classification (first 2000 chars)
+    sample_text = text[:2000] if len(text) > 2000 else text
+    
+    prompt = f"""
+    Analyze the following academic text and classify it into one of these subject categories:
+    - math: Mathematics, algebra, calculus, geometry, statistics, formulas, theorems, proofs
+    - science: Physics, chemistry, biology, natural sciences, experiments, theories, principles
+    - english: Literature, language arts, writing, poetry, novels, literary devices, authors
+    - history: Historical events, historical figures, past events, historical periods, historical documents
+    
+    Respond with ONLY one word: math, science, english, history, or default (if unclear).
+    
+    Text sample:
+    {sample_text}
     """
-
+    
     try:
         response = openai.chat.completions.create(
             model="gpt-4o-mini",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,
+            max_tokens=10
+        )
+        
+        subject = response.choices[0].message.content.strip().lower()
+        # Validate the response
+        valid_subjects = ['math', 'science', 'english', 'history', 'default']
+        if subject not in valid_subjects:
+            logger.warning(f"Invalid subject classification '{subject}', defaulting to 'default'")
+            return 'default'
+        
+        logger.info(f"Document classified as subject: {subject}")
+        return subject
+    except Exception as e:
+        logger.error(f"Error classifying document subject: {str(e)}")
+        return 'default'
+
+
+def load_prompt_file(subject: str) -> str:
+    """
+    Load the appropriate prompt file based on subject type.
+    Returns the prompt template as a string.
+    """
+    # Map subject to filename
+    subject_map = {
+        'math': 'mathPrompt.txt',
+        'science': 'sciencePrompt.txt',
+        'english': 'englishPrompt.txt',
+        'history': 'historyPrompt.txt',
+        'default': 'basePrompt.txt'
+    }
+    
+    filename = subject_map.get(subject.lower(), 'basePrompt.txt')
+    prompt_dir = os.path.join(os.path.dirname(__file__), 'generate_cypher_prompts')
+    filepath = os.path.join(prompt_dir, filename)
+    
+    try:
+        with open(filepath, 'r', encoding='utf-8') as f:
+            prompt_template = f.read()
+        logger.info(f"Loaded prompt file: {filename} for subject: {subject}")
+        return prompt_template
+    except FileNotFoundError:
+        logger.warning(f"Prompt file not found: {filepath}, using basePrompt.txt")
+        # Fallback to basePrompt
+        base_path = os.path.join(prompt_dir, 'basePrompt.txt')
+        try:
+            with open(base_path, 'r', encoding='utf-8') as f:
+                return f.read()
+        except FileNotFoundError:
+            logger.error(f"Base prompt file not found: {base_path}")
+            raise ValueError(f"Could not load prompt file for subject: {subject}")
+    except Exception as e:
+        logger.error(f"Error loading prompt file {filepath}: {str(e)}")
+        raise
+
+
+def chat_generate_cypher(text, global_schema, graph_id, subject: Optional[str] = None):
+    """
+    Generate a Cypher query from text using subject-specific prompts.
+    
+    Args:
+        text: The text content to process
+        global_schema: The current graph schema
+        graph_id: The graph ID
+        subject: Optional subject type (math, science, english, history). 
+                 If not provided, will try to retrieve from graph metadata or classify from text.
+    """
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+
+    openai.api_key = api_key
+    schema_summary = get_schema_summary(global_schema)
+
+    # Determine the subject type
+    if not subject:
+        # Try to get subject from graph metadata
+        subject = get_graph_subject(graph_id)
+        if not subject:
+            # If no metadata exists, classify from text
+            logger.info(f"No subject metadata found for graph {graph_id}, classifying from text")
+            subject = classify_document_subject(text)
+            # Store the classified subject for future use
+            try:
+                store_graph_metadata(graph_id, subject)
+            except Exception as e:
+                logger.warning(f"Could not store subject metadata: {str(e)}")
+    
+    # Ensure subject is not None
+    if not subject:
+        subject = 'default'
+    
+    # Load the appropriate prompt file
+    try:
+        prompt_template = load_prompt_file(subject)
+    except Exception as e:
+        logger.error(f"Error loading prompt file for subject '{subject}': {str(e)}, using default")
+        prompt_template = load_prompt_file('default')
+    
+    # Format the prompt template with graph_id, schema_summary, and text
+    # The prompt templates use {graph_id}, {schema_summary}, and {text} as placeholders
+    prompt = prompt_template.format(
+        graph_id=graph_id,
+        schema_summary=schema_summary,
+        text=text
+    )
+    
+    try:
+        response = openai.chat.completions.create(
+            model="gpt-4o",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -87,6 +240,163 @@ def chat_generate_cypher(text, global_schema, graph_id):
 
     except Exception as e:
         logger.error(f"Error generating Cypher query: {str(e)}")
+        raise  # Re-raise the exception to handle it in the API
+
+def get_relevant_graph_context(graph_id: str, user_query: str, max_nodes: int = 20) -> str:
+    """
+    Get relevant graph context based on user query using semantic search.
+    Returns a concise string representation of relevant nodes and their relationships.
+    """
+    driver = get_driver()
+    try:
+        # Use semantic search to find relevant nodes
+        relevant_nodes = semantic_search_graph_nodes(graph_id, user_query, top_k=max_nodes)
+        
+        if not relevant_nodes:
+            # Fallback to keyword search if semantic search fails
+            node_ids = search_graph_nodes(graph_id, user_query)
+            if not node_ids:
+                return "No relevant information found in the knowledge graph."
+            relevant_nodes = [(node_id, 0.0) for node_id in node_ids[:max_nodes]]
+        
+        # Get detailed information for relevant nodes
+        node_ids_list = [node_id for node_id, _ in relevant_nodes]
+        
+        with driver.session() as session:
+            # Fetch nodes with their relationships and related data
+            result = session.run("""
+                MATCH (n)
+                WHERE elementId(n) IN $node_ids
+                AND n.graphId = $graph_id
+                WITH n, labels(n) as node_labels
+                // Get related definitions
+                OPTIONAL MATCH (n)-[:HAS_DEFINITION]->(d:Definition)
+                WHERE d.graphId = $graph_id
+                WITH n, node_labels, collect(DISTINCT d.text) as definitions
+                // Get related examples
+                OPTIONAL MATCH (n)-[:HAS_EXAMPLE]->(e:Example)
+                WHERE e.graphId = $graph_id
+                WITH n, node_labels, definitions, collect(DISTINCT e.text) as examples
+                // Get related subtopics
+                OPTIONAL MATCH (n)-[:HAS_SUBTOPIC]->(s:Subtopic)
+                WHERE s.graphId = $graph_id
+                WITH n, node_labels, definitions, examples, collect(DISTINCT s.name) as subtopics
+                // Get connected topics
+                OPTIONAL MATCH (n)-[r]-(connected)
+                WHERE connected.graphId = $graph_id
+                WITH n, node_labels, definitions, examples, subtopics, 
+                     collect(DISTINCT {type: type(r), target: COALESCE(connected.name, connected.text, 'Unknown')}) as connections
+                RETURN {
+                    name: COALESCE(n.name, n.text, 'Unnamed'),
+                    labels: node_labels,
+                    text: n.text,
+                    definitions: definitions,
+                    examples: examples,
+                    subtopics: subtopics,
+                    connections: connections[0..5]  // Limit connections to avoid too much data
+                } as node_info
+                LIMIT $max_nodes
+            """, {"node_ids": node_ids_list, "graph_id": graph_id, "max_nodes": max_nodes})
+            
+            context_parts = []
+            for record in result:
+                node_info = record["node_info"]
+                node_type = ", ".join(node_info.get("labels", []))
+                name = node_info.get("name", "Unnamed")
+                text = node_info.get("text", "")
+                definitions = node_info.get("definitions", [])
+                examples = node_info.get("examples", [])
+                subtopics = node_info.get("subtopics", [])
+                connections = node_info.get("connections", [])
+                
+                # Build concise representation
+                node_str = f"{node_type}: {name}"
+                if text and text != name:
+                    # Limit text length
+                    text_preview = text[:200] + "..." if len(text) > 200 else text
+                    node_str += f"\n  Content: {text_preview}"
+                if definitions:
+                    defs_str = "; ".join(definitions[:2])  # Limit to 2 definitions
+                    if len(definitions) > 2:
+                        defs_str += "..."
+                    node_str += f"\n  Definitions: {defs_str}"
+                if examples:
+                    ex_str = "; ".join(examples[:2])  # Limit to 2 examples
+                    if len(examples) > 2:
+                        ex_str += "..."
+                    node_str += f"\n  Examples: {ex_str}"
+                if subtopics:
+                    node_str += f"\n  Subtopics: {', '.join(subtopics[:3])}"
+                if connections:
+                    conn_str = ", ".join([f"{c['type']} -> {c['target']}" for c in connections[:3]])
+                    node_str += f"\n  Related: {conn_str}"
+                
+                context_parts.append(node_str)
+            
+            return "\n\n".join(context_parts) if context_parts else "No relevant information found in the knowledge graph."
+            
+    except Exception as e:
+        logger.error(f"Error getting relevant graph context: {str(e)}")
+        # Fallback to empty context
+        return "Unable to retrieve graph context."
+    finally:
+        driver.close()
+
+
+def chat_generate_conversation_response(user_prompt, graph_id):
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+        
+    openai.api_key = api_key
+    
+    # Get only relevant graph context instead of entire graph
+    try:
+        graph_context = get_relevant_graph_context(graph_id, user_prompt, max_nodes=15)
+    except Exception as e:
+        logger.warning(f"Error getting relevant context, using minimal context: {str(e)}")
+        graph_context = "Graph context unavailable."
+
+    prompt = f"""
+    You are a helpful learning assistant. 
+    
+    Goal: Generate a natural language text response valid to a user's question or statement referring to an academic subject. Analyze the relevant graph information
+    provided below to answer the user's question. Use the information from the graph to provide accurate and helpful responses.
+    
+    Structure: structure the output as one or multiple paragraphs of text that directly address the user's prompt.
+      - Answer the question directly in one or more paragraphs.
+      - Use examples or definitions from the graph to support your answer when applicable.
+      - Explain further by connecting relevant topics from the graph database.
+      - If the user's prompt is vague or unrelated to the graph content, politely ask for clarification or more specific questions.
+      - End the response with an open-ended question to encourage further discussion.
+    
+    IMPORTANT: If the user doesn't ask a relevant question and just makes a statement, respond with a reasonable answer that would abide by natural
+    language and normal conversation to keep the conversation going. Answer as if you are a human tutor talking to another human student.
+      
+    Output: Output only the paragraphs that directly answer the user's question. Format the output in conversational english to help the user understand.
+    
+    Rules:
+    - The output paragraphs must be relevant to the user's prompt and based on the graph content provided.
+    - Use information only from the graph context provided below.
+    - Ensure clarity and coherence in the response.
+
+    Relevant Graph Information:
+    {graph_context}
+
+    User Prompt: {user_prompt}
+    """
+
+    try:
+        response = openai.chat.completions.create(
+            model="gpt-4o-mini",  # Using gpt-4o-mini for higher rate limits and lower cost
+            messages=[{"role": "user", "content": prompt}],
+        )
+
+        chatbot_response = response.choices[0].message.content.strip()
+        return chatbot_response
+
+    except Exception as e:
+        logger.error(f"Error generating Chatbot Response: {str(e)}")
         raise  # Re-raise the exception to handle it in the API
 
 def remove_code_block_markers(text, language='cypher'):
@@ -102,10 +412,11 @@ def remove_code_block_markers(text, language='cypher'):
     cleaned_text = '\n'.join(lines)
     return cleaned_text
 
+
 def showGraph(graph_id):
     driver = get_driver()
     session = driver.session()
-    
+
     try:
         # First, get all nodes with their properties for the specific graph_id
         nodes_result = session.run("""
@@ -113,10 +424,10 @@ def showGraph(graph_id):
             WHERE n.graphId = $graph_id 
             RETURN n, elementId(n) as id
         """, {"graph_id": graph_id})
-        
+
         nodes = []
         node_id_map = {}  # To keep track of node IDs for relationships
-        
+
         for record in nodes_result:
             node = record['n']
             node_id = record['id']
@@ -127,7 +438,7 @@ def showGraph(graph_id):
             }
             nodes.append(node_data)
             node_id_map[node_id] = len(nodes) - 1  # Store index for relationship mapping
-        
+
         # Then get all relationships for the specific graph_id
         rel_result = session.run("""
             MATCH (source)-[r]->(target)
@@ -135,7 +446,7 @@ def showGraph(graph_id):
             RETURN elementId(source) as source_id, elementId(target) as target_id, 
                    type(r) as type, properties(r) as properties
         """, {"graph_id": graph_id})
-        
+
         relationships = []
         for record in rel_result:
             rel_data = {
@@ -145,16 +456,16 @@ def showGraph(graph_id):
                 'properties': record['properties']
             }
             relationships.append(rel_data)
-        
+
         return {
             'nodes': nodes,
             'relationships': relationships
         }
-        
+
     except Exception as e:
         logger.error(f"Error fetching graph data: {str(e)}")
         raise
-    
+
     finally:
         session.close()
         driver.close()
@@ -168,12 +479,65 @@ def get_driver():
         auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"])
     )
 
+
+async def verify_user_answer(question: str, user_answer: str, correct_answer: str) -> Tuple[bool, str, Optional[str]]:
+    """
+    Verifies a user's answer using OpenAI's GPT model, providing a score, feedback, and a potential follow-up question.
+    """
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+
+    from openai import AsyncOpenAI
+    client = AsyncOpenAI(api_key=api_key)
+
+    prompt = f"""
+    You are an AI grader. Your task is to evaluate a user's answer to a question based on a provided correct answer.
+    Provide a score from 0 to 100, where 100 is perfectly correct.
+    Also, provide constructive feedback for the user.
+    If the score is below 70, generate a follow-up question to help the user better understand the concept.
+
+    The response MUST be in this exact JSON format:
+    {{
+        "score": <score_integer>,
+        "feedback": "...",
+        "followUpQuestion": "..."
+    }}
+
+    Question: {question}
+    Correct Answer: {correct_answer}
+    User's Answer: {user_answer}
+    """
+
+    try:
+        completion = await client.chat.completions.create(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_object"},
+        )
+
+        response_content = completion.choices[0].message.content
+        if not response_content:
+            raise ValueError("No content in OpenAI response")
+
+        result = json.loads(response_content)
+        is_correct = result.get("score", 0) >= 70
+        feedback = result.get("feedback", "No feedback provided.")
+        follow_up_question = result.get("followUpQuestion") if not is_correct else None
+
+        return is_correct, feedback, follow_up_question
+
+    except Exception as e:
+        logger.error(f"Error verifying answer with OpenAI: {str(e)}")
+        raise
+
 # Define known relationship types and corresponding question templates
 RELATION_QUESTIONS = {
     "HAS_DEFINITION": lambda t, d: f"What is {t}?",
     "HAS_EXAMPLE": lambda t, e: f"Can you give an example of {t}?",
     "HAS_SUBTOPIC": lambda t, st: f"What are the subtopics of {t}? (e.g., {st})"
 }
+
 
 # Generate a random question based on a specific relationship type
 def get_random_question(session, existing_questions, graph_id):
@@ -217,6 +581,7 @@ def get_random_question(session, existing_questions, graph_id):
 
     return None
 
+
 # Generate 5 unique natural language questions from the graph
 def generate_questions(graph_id):
     driver = get_driver()
@@ -234,6 +599,7 @@ def generate_questions(graph_id):
     finally:
         driver.close()
 
+
 # Run and print the generated questions
 # Removed immediate function call that would fail without graph_id
 
@@ -246,50 +612,1077 @@ def get_random_question_with_answer(session, existing_questions, graph_id):
             query = """
             MATCH (t:Topic)-[:HAS_DEFINITION]->(d:Definition)
             WHERE t.graphId = $graph_id AND d.graphId = $graph_id
-            WITH t.name AS topic, d.text AS definition, rand() AS r
+            WITH t.name AS topic, COALESCE(t.topicID, elementId(t)) AS topicId, d.text AS definition, rand() AS r
             ORDER BY r LIMIT 1
-            RETURN topic, definition
+            RETURN topic, topicId, definition
             """
         elif rel == "HAS_EXAMPLE":
             query = """
             MATCH (t:Topic)-[:HAS_EXAMPLE]->(e:Example)
             WHERE t.graphId = $graph_id AND e.graphId = $graph_id
-            WITH t.name AS topic, e.text AS example, rand() AS r
+            WITH t.name AS topic, COALESCE(t.topicID, elementId(t)) AS topicId, e.text AS example, rand() AS r
             ORDER BY r LIMIT 1
-            RETURN topic, example
+            RETURN topic, topicId, example
             """
         elif rel == "HAS_SUBTOPIC":
             query = """
             MATCH (t:Topic)-[:HAS_SUBTOPIC]->(st:Subtopic)
             WHERE t.graphId = $graph_id AND st.graphId = $graph_id
-            WITH t.name AS topic, st.name AS subtopic, rand() AS r
+            WITH t.name AS topic, COALESCE(t.topicID, elementId(t)) AS topicId, st.name AS subtopic, rand() AS r
             ORDER BY r LIMIT 1
-            RETURN topic, subtopic
+            RETURN topic, topicId, subtopic
             """
         else:
             continue
 
         result = session.run(query, {"graph_id": graph_id}).values()
         if result:
-            topic, detail = result[0]
+            topic, topic_id, detail = result[0]
             question = RELATION_QUESTIONS[rel](topic, detail)
             if question not in existing_questions:
-                return (question, detail)  # include answer
+                return (question, detail, topic_id)  # include answer and topic_id (or elementId as fallback)
 
     return None
+
 
 def generate_questions_with_answers(graph_id):
     driver = get_driver()
     try:
         with driver.session() as session:
-            qa_pairs = set()
-            while len(qa_pairs) < 5:
-                pair = get_random_question_with_answer(session, {q for q, _ in qa_pairs}, graph_id)
-                if pair:
-                    qa_pairs.add(pair)
+            questions = []
+            existing_questions = set()
+            while len(questions) < 5:
+                result = get_random_question_with_answer(session, existing_questions, graph_id)
+                if result:
+                    question_text, answer, topic_id = result
+                    existing_questions.add(question_text)
+                    
+                    # Create a proper question object with conceptId
+                    question_obj = {
+                        "kind": "question",
+                        "format": "open_ended",  # Legacy questions are open-ended
+                        "id": str(uuid4()),
+                        "text": question_text,
+                        "correct_answer": answer,
+                        "explanation": "",
+                        "topic_id": topic_id,
+                        "conceptId": topic_id,  # Add conceptId for frontend compatibility
+                        "concept_id": topic_id,  # Add concept_id as alternative
+                        "difficulty": "medium"
+                    }
+                    questions.append(question_obj)
                 else:
                     break
-            return list(qa_pairs)
+            return questions
     finally:
         driver.close()
 
+
+def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
+    """
+    Fetches a user's confidence scores for all nodes (topics and concepts) in a given graph.
+    Returns a dict mapping concept_id (topicID or elementId) to confidence score.
+    """
+    if not user_id:
+        return {}
+
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            result = session.run("""
+                MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
+                WHERE n.graphId = $graph_id
+                RETURN COALESCE(n.topicID, elementId(n)) as conceptId, r.confidenceScore as score
+            """, {"user_id": user_id, "graph_id": graph_id})
+
+            progress_dict = {record["conceptId"]: record["score"] for record in result}
+            logger.info(f"Fetched progress for user {user_id} on graph {graph_id}: {len(progress_dict)} topics found.")
+            return progress_dict
+    except Exception as e:
+        logger.error(f"Error fetching user progress: {str(e)}")
+        return {}
+    finally:
+        driver.close()
+
+
+async def update_confidence_score(user_id: str, concept_id: str, is_correct: bool, is_retry: bool):
+    """
+    Updates the confidence score for a user on a specific concept.
+    Handles both topicID (for Topic nodes) and elementId (for other nodes).
+    """
+    if not user_id or not concept_id:
+        logger.warning("Skipping confidence score update: missing user_id or concept_id.")
+        return
+
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            # Check if concept_id looks like an elementId (contains colons like "4:uuid:123")
+            is_element_id = ':' in concept_id
+            
+            if is_element_id:
+                # Use elementId to find the node
+                # First, find or create the node's progress tracking
+                result = session.run("""
+                    MERGE (u:User {id: $user_id})
+                    WITH u
+                    MATCH (n)
+                    WHERE elementId(n) = $concept_id
+                    MERGE (u)-[r:HAS_PROGRESS]->(n)
+                    ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
+                    ON MATCH SET r.updatedAt = timestamp()
+                    RETURN r.confidenceScore as score
+                """, {"user_id": user_id, "concept_id": concept_id})
+            else:
+                # Use topicID to find/create Topic node
+                result = session.run("""
+                    MERGE (u:User {id: $user_id})
+                    MERGE (t:Topic {topicID: $concept_id})
+                    MERGE (u)-[r:HAS_PROGRESS]->(t)
+                    ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
+                    ON MATCH SET r.updatedAt = timestamp()
+                    RETURN r.confidenceScore as score
+                """, {"user_id": user_id, "concept_id": concept_id})
+
+            record = result.single()
+            if not record:
+                logger.error(f"Could not find/create node for concept_id: {concept_id}")
+                return
+                
+            current_score = record["score"]
+
+            # Update score
+            if is_correct:
+                current_score += 0.1 if not is_retry else 0.05
+            else:
+                current_score -= 0.1
+
+            # Clamp score between 0 and 1
+            new_score = max(0, min(1, current_score))
+
+            # Save the new score
+            if is_element_id:
+                session.run("""
+                    MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
+                    WHERE elementId(n) = $concept_id
+                    SET r.confidenceScore = $new_score
+                """, {"user_id": user_id, "concept_id": concept_id, "new_score": new_score})
+            else:
+                session.run("""
+                    MATCH (:User {id: $user_id})-[r:HAS_PROGRESS]->(:Topic {topicID: $concept_id})
+                    SET r.confidenceScore = $new_score
+                """, {"user_id": user_id, "concept_id": concept_id, "new_score": new_score})
+
+            logger.info(f"Updated confidence for user {user_id} on concept {concept_id} to {new_score}")
+
+    except Exception as e:
+        logger.error(f"Error updating confidence score: {str(e)}")
+        raise
+    finally:
+        driver.close()
+
+
+def get_single_node_context(session, graph_id: str, used_nodes: set, confidence_dict: Dict[str, float] = None) -> dict:
+    """
+    Fetch a single node (of any type) with all its context and confidence score.
+    Can fetch Topics, Definitions, Examples, Subtopics, and other node types.
+    Prioritizes nodes with low confidence scores (< 0.5) if confidence_dict is provided.
+    """
+    # Query to get nodes of all types with their properties
+    # This query gets Topics, Definitions, Examples, Subtopics, and other node types
+    query = """
+        MATCH (n)
+        WHERE n.graphId = $graph_id
+        AND (
+            n:Topic OR n:Subtopic OR n:Definition OR n:Example OR 
+            n:Source OR n:Application OR n:Event OR n:Figure OR 
+            n:Location OR n:Concept OR n:Document OR n:Cause OR
+            n:Equation OR n:Principle OR n:Theory OR n:Evidence OR
+            n:Scientist OR n:Work OR n:Author OR n:LiteraryDevice OR
+            n:Theme OR n:CriticalTheory OR n:Genre
+        )
+        AND (
+            (n:Topic AND (n.name IS NOT NULL AND n.name <> "")) OR
+            (n:Subtopic AND (n.name IS NOT NULL AND n.name <> "")) OR
+            (n:Definition AND (n.text IS NOT NULL AND n.text <> "")) OR
+            (n:Example AND (n.text IS NOT NULL AND n.text <> "")) OR
+            (n.name IS NOT NULL AND n.name <> "") OR
+            (n.text IS NOT NULL AND n.text <> "")
+        )
+        WITH n, labels(n) as node_labels
+        // Get node identifier (name or text)
+        WITH n, node_labels,
+            COALESCE(n.name, n.text, elementId(n)) as node_identifier
+        WHERE NOT node_identifier IN $used_nodes
+        // Get related definitions if this is a Topic or Subtopic
+        OPTIONAL MATCH (n)-[:HAS_DEFINITION]->(d:Definition)
+        WHERE d.graphId = $graph_id
+        WITH n, node_labels, node_identifier, collect(DISTINCT d.text) as definitions
+        // Get related examples
+        OPTIONAL MATCH (n)-[:HAS_EXAMPLE]->(e:Example)
+        WHERE e.graphId = $graph_id
+        WITH n, node_labels, node_identifier, definitions, collect(DISTINCT e.text) as examples
+        // Get related subtopics if this is a Topic
+        OPTIONAL MATCH (n)-[:HAS_SUBTOPIC]->(s:Subtopic)
+        WHERE s.graphId = $graph_id
+        WITH n, node_labels, node_identifier, definitions, examples, collect(DISTINCT s.name) as subtopics
+        // Get parent topic if this is a Subtopic, Definition, or Example
+        OPTIONAL MATCH (t:Topic)-[:HAS_SUBTOPIC|HAS_DEFINITION|HAS_EXAMPLE]->(n)
+        WHERE t.graphId = $graph_id
+        WITH n, node_labels, node_identifier, definitions, examples, subtopics, collect(DISTINCT t.name) as parent_topics
+        RETURN {
+            node_id: elementId(n),
+            node_labels: node_labels,
+            name: n.name,
+            text: n.text,
+            topicID: n.topicID,
+            definitions: definitions,
+            examples: examples,
+            subtopics: subtopics,
+            parent_topics: parent_topics,
+            exposure_count: COALESCE(n.exposure_count, 0),
+            node_identifier: node_identifier
+        } as nodeInfo
+        LIMIT 100
+    """
+
+    result = session.run(query, {"graph_id": graph_id, "used_nodes": list(used_nodes)})
+    nodes = list(result)
+
+    if not nodes:
+        return None
+
+    # If we have confidence data, prioritize low-confidence topics
+    if confidence_dict:
+        # Separate nodes into low confidence (< 0.5) and others
+        low_confidence_nodes = []
+        other_nodes = []
+
+        for record in nodes:
+            info = record["nodeInfo"]
+            topic_id = info.get("topicID")
+            if topic_id:
+                confidence = confidence_dict.get(topic_id, 0.5)
+            else:
+                confidence = 0.5  # Default for non-topic nodes
+
+            if confidence <= 0.5:
+                low_confidence_nodes.append((record, confidence))
+            else:
+                other_nodes.append((record, confidence))
+
+        # 80% chance to pick from low confidence nodes if available
+        if low_confidence_nodes and random.random() < 0.8:
+            weights = [1.0 - conf for _, conf in low_confidence_nodes]
+            selected_record = random.choices([rec for rec, _ in low_confidence_nodes], weights=weights, k=1)[0]
+        elif other_nodes:
+            selected_record = random.choice([rec for rec, _ in other_nodes])
+        elif low_confidence_nodes:
+            selected_record = random.choice([rec for rec, _ in low_confidence_nodes])
+        else:
+            return None
+    else:
+        # No confidence data, pick randomly with richness scoring
+        nodes_with_richness = []
+        for record in nodes:
+            info = record["nodeInfo"]
+            richness = len(info.get("definitions", [])) + len(info.get("examples", [])) + len(info.get("subtopics", []))
+            # Boost richness for nodes with text content
+            if info.get("text"):
+                richness += 1
+            if info.get("name"):
+                richness += 1
+            nodes_with_richness.append((record, richness))
+
+        # Sort by richness and add some randomness
+        nodes_with_richness.sort(key=lambda x: x[1], reverse=True)
+        # Pick from top 50% with randomness
+        top_half = max(1, len(nodes_with_richness) // 2)
+        selected_record = random.choice(nodes_with_richness[:top_half])[0]
+
+    info = selected_record["nodeInfo"]
+
+    # Get confidence score (only for Topics)
+    topic_id = info.get("topicID")
+    confidence = confidence_dict.get(topic_id, 0.5) if (confidence_dict and topic_id) else 0.5
+
+    # Format the context based on node type
+    node_labels = info.get("node_labels", [])
+    node_name = info.get("name") or info.get("text") or "Unknown"
+    node_type = node_labels[0] if node_labels else "Node"
+    
+    section = [f"{node_type}: {node_name}"]
+    
+    # Add node's own text if it's a Definition or Example
+    if info.get("text") and node_type in ["Definition", "Example"]:
+        section.append(f"Content: {info['text']}")
+
+    # Add parent topics if this is a Subtopic, Definition, or Example
+    if info.get("parent_topics"):
+        section.append("Related Topics:")
+        section.extend(f"- {pt}" for pt in info["parent_topics"])
+
+    if info.get("definitions"):
+        section.append("Definitions:")
+        section.extend(f"- {d}" for d in info["definitions"])
+
+    if info.get("examples"):
+        section.append("Examples:")
+        section.extend(f"- {e}" for e in info["examples"])
+
+    if info.get("subtopics"):
+        section.append("Subtopics:")
+        section.extend(f"- {s}" for s in info["subtopics"])
+
+    # Always provide at least the node name/text as context
+    context_text = "\n".join(section) if section else f"{node_type}: {node_name}"
+
+    # Get node_id (elementId) which is always available as a unique identifier
+    node_id = info.get("node_id")
+    
+    # If topic_id is None (non-Topic nodes), use node_id as the conceptId
+    # This ensures all nodes have a consistent identifier for confidence tracking
+    concept_id = topic_id if topic_id else node_id
+    
+    return {
+        "topic_name": node_name,  # Keep for compatibility
+        "node_name": node_name,
+        "node_type": node_type,
+        "topic_id": topic_id,  # May be None for non-topic nodes
+        "node_id": node_id,  # Always available - element ID from Neo4j
+        "concept_id": concept_id,  # The ID to use for confidence tracking
+        "context": context_text,
+        "exposure_count": info.get("exposure_count", 0),
+        "confidence_score": confidence,
+        "node_identifier": info.get("node_identifier", node_name)
+    }
+
+# Keep the old function name for backward compatibility
+def get_single_topic_context(session, graph_id: str, used_topics: set, confidence_dict: Dict[str, float] = None) -> dict:
+    """Alias for get_single_node_context for backward compatibility"""
+    return get_single_node_context(session, graph_id, used_topics, confidence_dict)
+
+
+def select_question_type_by_confidence(confidence_score: float, randomize: bool = False) -> Tuple[str, str]:
+    """
+    Select question type and difficulty based on confidence score:
+    - Low confidence (0.0 - 0.4): True/False or basic MCQ
+    - Medium confidence (0.4 - 0.7): More complex MCQ
+    - High confidence (0.7 - 1.0): Complex MCQ
+    
+    If randomize=True, randomly selects between tf, mcq, and open_ended with random difficulty.
+
+    Returns:
+        Tuple of (question_type, difficulty_level)
+    """
+    if randomize:
+        # Randomly select question type (33% each)
+        question_types = ["tf", "mcq", "open_ended"]
+        selected_type = random.choice(question_types)
+        difficulty = random.choice(["basic", "medium", "complex"])
+        return (selected_type, difficulty)
+    
+    # Original confidence-based logic
+    if confidence_score < 0.4:
+        # Low confidence: mostly TF (70%) or basic MCQ (30%)
+        if random.random() < 0.7:
+            return ("tf", "basic")
+        else:
+            return ("mcq", "basic")
+    elif confidence_score < 0.7:
+        # Medium confidence: complex MCQ
+        return ("mcq", "medium")
+    else:
+        # High confidence: complex MCQ
+        return ("mcq", "complex")
+
+
+def update_topic_exposure(session, graph_id: str, topic_name: str):
+    """Increment exposure count for a topic"""
+    query = """
+        MATCH (t:Topic {name: $topic_name, graphId: $graph_id})
+        SET t.exposure_count = COALESCE(t.exposure_count, 0) + 1
+        RETURN t.exposure_count as new_count
+        LIMIT 1
+    """
+    result = session.run(query, {"topic_name": topic_name, "graph_id": graph_id})
+    records = list(result)
+    if records:
+        record = records[0]  # Get first record if multiple exist
+        logger.info(f"Updated exposure count for '{topic_name}' to {record['new_count']}")
+
+
+def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress_dict: Dict = None, question_type: Optional[str] = None) -> List[dict]:
+    """
+    Generate mixed questions using LangChain with confidence-based topic selection and difficulty.
+
+    Args:
+        graph_id: The graph to generate questions from
+        num_questions: Number of questions to generate
+        progress_dict: Dict mapping topicID to confidence score (0.0-1.0)
+        question_type: Optional filter for question type ('mcq', 'tf', 'open_ended'). If None, randomly selects from all types.
+    """
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            llm = ChatOpenAI(temperature=0.7, model="gpt-4o")
+            used_topics = set()
+            questions = []
+            attempts = 0
+            max_attempts = num_questions * 3  # Allow more attempts to ensure we get all questions
+
+            # Track question types used in this quiz for balanced mixing
+            question_types_used = {"mcq": 0, "tf": 0, "open_ended": 0}
+            all_question_types = ["mcq", "tf", "open_ended"]
+
+            # Convert progress_dict keys from conceptId to topicID if needed
+            # Assuming progress_dict already uses topicID as keys
+            confidence_dict = progress_dict if progress_dict else {}
+
+            logger.info(f"Starting question generation with confidence data for {len(confidence_dict)} topics")
+
+            # Get all available nodes (not just topics) first
+            node_result = session.run("""
+                MATCH (n)
+                WHERE n.graphId = $graph_id
+                AND (
+                    n:Topic OR n:Subtopic OR n:Definition OR n:Example OR 
+                    n:Source OR n:Application OR n:Event OR n:Figure OR 
+                    n:Location OR n:Concept OR n:Document OR n:Cause OR
+                    n:Equation OR n:Principle OR n:Theory OR n:Evidence OR
+                    n:Scientist OR n:Work OR n:Author OR n:LiteraryDevice OR
+                    n:Theme OR n:CriticalTheory OR n:Genre
+                )
+                AND (
+                    (n.name IS NOT NULL AND n.name <> "") OR
+                    (n.text IS NOT NULL AND n.text <> "")
+                )
+                RETURN COALESCE(n.name, n.text, elementId(n)) as node_identifier
+            """, {"graph_id": graph_id})
+            available_nodes = [record["node_identifier"] for record in node_result]
+
+            if not available_nodes:
+                logger.warning("No nodes found in graph")
+                return []
+
+            while len(questions) < num_questions and attempts < max_attempts:
+                attempts += 1
+
+                # Reset used_nodes if we've used all nodes but still need questions
+                if len(used_topics) == len(available_nodes):
+                    logger.info("Resetting used nodes to generate more questions")
+                    used_topics.clear()
+
+                # Get node (of any type) with confidence-based prioritization
+                topic_data = get_single_node_context(session, graph_id, used_topics, confidence_dict)
+                if not topic_data:
+                    logger.warning(f"Skipping iteration {attempts} due to no node data available")
+                    # If we've tried many times and still no nodes, break
+                    if attempts > max_attempts * 0.8:
+                        logger.warning(f"Stopping early after {attempts} attempts, generated {len(questions)}/{num_questions} questions")
+                        break
+                    continue  # Try again with a fresh node
+                
+                # Ensure context exists (should always have at least node name/text now)
+                if not topic_data.get("context"):
+                    topic_data["context"] = f"{topic_data.get('node_type', 'Node')}: {topic_data.get('node_name', 'Unknown')}"
+                
+                # Use node_identifier if available, otherwise use topic_name for compatibility
+                node_identifier = topic_data.get("node_identifier") or topic_data.get("topic_name")
+                used_topics.add(node_identifier)
+
+                # Select question type and difficulty
+                # If question_type is specified, use it; otherwise ensure balanced mix
+                if question_type and question_type in ["mcq", "tf", "open_ended"]:
+                    # Use specified question type, randomize difficulty
+                    selected_type = question_type
+                    difficulty = random.choice(["basic", "medium", "complex"])
+                    logger.debug(f"Using specified question type: {selected_type}")
+                else:
+                    # For mixed mode, ensure balanced distribution of question types
+                    # Strategy: For first 3 questions, guarantee one of each type
+                    # After that, ensure balanced distribution
+                    questions_generated = len(questions)
+                    
+                    # Find which types haven't been used yet
+                    unused_types = [qt for qt in all_question_types if question_types_used[qt] == 0]
+                    
+                    if questions_generated < 3:
+                        # First 3 questions: MUST use a type that hasn't been used yet
+                        if unused_types:
+                            # Force selection from unused types only
+                            selected_type = random.choice(unused_types)
+                            logger.info(f"Mixed mode (first 3, Q{questions_generated + 1}): forcing unused type {selected_type} (unused: {unused_types}, used: {[qt for qt in all_question_types if question_types_used[qt] > 0]})")
+                        else:
+                            # All types used in first 3 (shouldn't happen, but handle it)
+                            min_count = min(question_types_used.values())
+                            underrepresented_types = [qt for qt in all_question_types if question_types_used[qt] == min_count]
+                            selected_type = random.choice(underrepresented_types) if underrepresented_types else random.choice(all_question_types)
+                            logger.warning(f"Mixed mode (first 3, Q{questions_generated + 1}): all types used, selecting from underrepresented: {selected_type}")
+                    else:
+                        # After first 3, ensure balanced distribution
+                        min_count = min(question_types_used.values())
+                        max_count = max(question_types_used.values())
+                        
+                        # Find types that are underrepresented (have the minimum count)
+                        underrepresented_types = [qt for qt in all_question_types if question_types_used[qt] == min_count]
+                        
+                        # Always prefer underrepresented types to maintain balance
+                        if len(underrepresented_types) > 0:
+                            # If there's any imbalance, ALWAYS pick from underrepresented
+                            if max_count > min_count:
+                                # 100% chance to pick from underrepresented types when imbalanced
+                                selected_type = random.choice(underrepresented_types)
+                                logger.info(f"Mixed mode (Q{questions_generated + 1}): selected underrepresented {selected_type} (min={min_count}, max={max_count}, underrepresented: {underrepresented_types})")
+                            else:
+                                # Balanced, pick randomly from all
+                                selected_type = random.choice(underrepresented_types)
+                                logger.info(f"Mixed mode (Q{questions_generated + 1}): balanced selection {selected_type}")
+                        else:
+                            # Fallback (shouldn't happen)
+                            selected_type = random.choice(all_question_types)
+                            logger.warning(f"Mixed mode (Q{questions_generated + 1}): fallback random selection {selected_type}")
+                    
+                    # Randomize difficulty
+                    difficulty = random.choice(["basic", "medium", "complex"])
+                    
+                    # Track this question type BEFORE generating the question
+                    question_types_used[selected_type] += 1
+                    logger.info(f"Mixed mode: selected {selected_type} (distribution after: mcq={question_types_used['mcq']}, tf={question_types_used['tf']}, open_ended={question_types_used['open_ended']})")
+                
+                question_type = selected_type  # Use the selected type for the rest of the function
+
+                node_name = topic_data.get("node_name") or topic_data.get("topic_name", "Unknown")
+                node_type = topic_data.get("node_type", "Node")
+                logger.info(f"{node_type}: {node_name}, Confidence: {topic_data['confidence_score']:.2f}, Type: {question_type}, Difficulty: {difficulty}")
+
+                # Update exposure count after selecting this node (only for Topics)
+                if node_type == "Topic" and topic_data.get("topic_name"):
+                    update_topic_exposure(session, graph_id, topic_data["topic_name"])
+
+                if question_type == "open_ended":
+                    # Open-ended questions with varying difficulty
+                    if difficulty == "basic":
+                        difficulty_text = "BASIC - Test recall and basic understanding. Ask for definitions, key terms, or straightforward explanations."
+                    elif difficulty == "medium":
+                        difficulty_text = "MEDIUM - Test application and comprehension. Ask for explanations of concepts, relationships, or how things work."
+                    else:  # complex
+                        difficulty_text = "COMPLEX - Test synthesis, evaluation, and mastery. Ask for analysis, comparisons, or critical thinking about the topic."
+                    
+                    template = """Generate ONE open-ended question based on this academic content.
+
+                                Content:
+                                {context}
+
+                                Difficulty: """ + difficulty_text + """
+                                Requirements:
+                                - Ask a question that requires a written response (not yes/no or multiple choice)
+                                - The question should test understanding, not just recall
+                                - Provide a sample correct answer that demonstrates the expected depth
+                                - Keep academic tone
+
+                                Return the question in this exact JSON format (no other text):
+                                {{
+                                    "type": "open_ended",
+                                    "question": "question text",
+                                    "correct_answer": "sample correct answer",
+                                    "explanation": "one sentence explanation",
+                                    "options": []
+                                }}
+                                """
+                elif question_type == "mcq":
+                    if difficulty == "basic":
+                        template = """Generate ONE BASIC multiple choice question based on this academic content.
+
+                                    Content:
+                                    {context}
+
+                                    Difficulty: BASIC - Test recall and basic understanding
+                                    Requirements:
+                                    - Exactly 4 options labeled A) B) C) D)
+                                    - Focus on definitions, key terms, or straightforward concepts
+                                    - One clearly correct answer
+                                    - Distractors should be clearly wrong to someone who understood the material
+                                    - Options similar in length and style
+                                    - One-sentence explanation of the correct answer
+                                    - Keep academic tone
+
+                                    Return the question in this exact JSON format (no other text):
+                                    {{
+                                        "type": "mcq",
+                                        "question": "question text",
+                                        "correct_answer": "A/B/C/D",
+                                        "explanation": "one sentence explanation",
+                                        "options": ["A) ...", "B) ...", "C) ...", "D) ..."]
+                                    }}
+                                    """
+                    elif difficulty == "medium":
+                        template = """Generate ONE MEDIUM difficulty multiple choice question based on this academic content.
+
+                                    Content:
+                                    {context}
+
+                                    Difficulty: MEDIUM - Test application and comprehension
+                                    Requirements:
+                                    - Exactly 4 options labeled A) B) C) D)
+                                    - Require applying concepts or analyzing relationships
+                                    - One clearly correct answer
+                                    - Plausible but incorrect distractors that test deeper understanding
+                                    - Options similar in length and style
+                                    - One-sentence explanation of the correct answer
+                                    - Keep academic tone
+
+                                    Return the question in this exact JSON format (no other text):
+                                    {{
+                                        "type": "mcq",
+                                        "question": "question text",
+                                        "correct_answer": "A/B/C/D",
+                                        "explanation": "one sentence explanation",
+                                        "options": ["A) ...", "B) ...", "C) ...", "D) ..."]
+                                    }}
+                                    """
+                    else:  # complex
+                        template = """Generate ONE COMPLEX multiple choice question based on this academic content.
+
+                                    Content:
+                                    {context}
+
+                                    Difficulty: COMPLEX - Test synthesis, evaluation, and mastery
+                                    Requirements:
+                                    - Exactly 4 options labeled A) B) C) D)
+                                    - Require synthesizing multiple concepts or evaluating scenarios
+                                    - Test edge cases, exceptions, or nuanced understanding
+                                    - One clearly correct answer
+                                    - Very plausible distractors that might seem correct without deep knowledge
+                                    - Options similar in length and style
+                                    - One-sentence explanation of the correct answer
+                                    - Keep academic tone
+
+                                    Return the question in this exact JSON format (no other text):
+                                    {{
+                                        "type": "mcq",
+                                        "question": "question text",
+                                        "correct_answer": "A/B/C/D",
+                                        "explanation": "one sentence explanation",
+                                        "options": ["A) ...", "B) ...", "C) ...", "D) ..."]
+                                    }}
+                                    """
+                else:  # tf
+                    template = """Generate ONE true/false question based on this academic content.
+
+                                Content:
+                                {context}
+
+                                Difficulty: BASIC - Test fundamental understanding
+                                Requirements:
+                                - Clear, unambiguous statement
+                                - Target specific concepts from the content
+                                - Test basic recall and comprehension
+                                - One-sentence explanation of the correct answer
+                                - Keep academic tone
+
+                                Return the question in this exact JSON format (no other text):
+                                {{
+                                    "type": "tf",
+                                    "question": "statement to evaluate",
+                                    "correct_answer": "T or F",
+                                    "explanation": "one sentence explanation",
+                                    "options": []
+                                }}
+                                """
+                prompt = ChatPromptTemplate.from_template(template)
+                messages = prompt.format_messages(context=topic_data["context"])
+                try:
+                    response = llm.invoke(messages)
+                    # Get and clean up the response text
+                    response_text = response.content.strip()
+                    if response_text.startswith('```json'):
+                        response_text = response_text[7:]
+                    if response_text.endswith('```'):
+                        response_text = response_text[:-3]
+                    response_text = response_text.strip()
+
+                    node_name = topic_data.get("node_name") or topic_data.get("topic_name", "Unknown")
+                    node_type = topic_data.get("node_type", "Node")
+                    logger.info(f"Generated {question_type} question for {node_type}: {node_name}")
+
+                    # Parse JSON
+                    q = json.loads(response_text)
+
+                    # Add ID
+                    q["id"] = str(uuid4())
+
+                    # Format question text
+                    question_text = q["question"]
+                    if q["type"] == "tf":
+                        question_text = f"True or False: {question_text}"
+                    elif q["type"] == "mcq":
+                        if not q.get("options"):
+                            q["options"] = [
+                                "A) Missing option",
+                                "B) Missing option",
+                                "C) Missing option",
+                                "D) Missing option"
+                            ]
+                        question_text = question_text + "\n" + "\n".join(q["options"])
+                    elif q["type"] == "open_ended":
+                        # Open-ended questions don't need formatting, just use as-is
+                        pass
+
+                    # Get the concept_id for confidence tracking
+                    # This is either the topicID (for Topic nodes) or elementId (for other nodes)
+                    concept_id = topic_data.get("concept_id")
+                    
+                    questions.append({
+                        "kind": "question",
+                        "format": q["type"],
+                        "id": q["id"],
+                        "text": question_text,
+                        "correct_answer": q["correct_answer"],
+                        "explanation": q["explanation"],
+                        "topic_id": topic_data.get("topic_id"),  # May be None for non-topic nodes
+                        "conceptId": concept_id,  # Use for confidence tracking
+                        "concept_id": concept_id,  # Alternative field name
+                        "node_type": topic_data.get("node_type"),  # Include node type for frontend
+                        "difficulty": difficulty
+                    })
+
+                except json.JSONDecodeError as e:
+                    logger.error(f"Failed to parse JSON after {len(questions)} questions: {str(e)}")
+                    logger.error(f"Raw response: {response_text}")
+                    continue
+                except Exception as e:
+                    logger.error(f"Error generating question after {len(questions)} questions: {str(e)}")
+                    continue
+
+            return questions
+
+    except Exception as e:
+        logger.error(f"Error in generate_langchain_questions: {str(e)}")
+        raise
+    finally:
+        driver.close()
+
+
+def search_graph_nodes(graph_id: str, query: str) -> List[str]:
+    """
+    Perform basic keyword search on graph nodes.
+    Searches in node names, text, descriptions, and other text properties.
+    
+    Args:
+        graph_id: The graph ID to search within
+        query: Search query string
+        
+    Returns:
+        List of node IDs (elementId) that match the query
+    """
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            # Case-insensitive search across multiple properties
+            # Use CASE WHEN to handle null values properly
+            cypher_query = """
+                MATCH (n)
+                WHERE n.graphId = $graph_id
+                AND (
+                    (n.name IS NOT NULL AND toLower(toString(n.name)) CONTAINS toLower($query))
+                    OR (n.text IS NOT NULL AND toLower(toString(n.text)) CONTAINS toLower($query))
+                    OR (n.description IS NOT NULL AND toLower(toString(n.description)) CONTAINS toLower($query))
+                    OR (n.explanation IS NOT NULL AND toLower(toString(n.explanation)) CONTAINS toLower($query))
+                    OR (n.illustration IS NOT NULL AND toLower(toString(n.illustration)) CONTAINS toLower($query))
+                    OR (n.topicID IS NOT NULL AND toLower(toString(n.topicID)) CONTAINS toLower($query))
+                )
+                RETURN elementId(n) as node_id, n.name as name, labels(n) as labels
+                LIMIT 50
+            """
+            
+            result = session.run(cypher_query, {
+                "graph_id": graph_id,
+                "query": query
+            })
+            
+            node_ids = []
+            for record in result:
+                node_ids.append(record["node_id"])
+                logger.debug(f"Found matching node: {record.get('name', 'unnamed')} (ID: {record['node_id']})")
+            
+            logger.info(f"Search for '{query}' in graph {graph_id}: found {len(node_ids)} nodes")
+            
+            # If no results, try a simpler search that checks all string properties
+            if len(node_ids) == 0:
+                logger.info(f"No results with property-specific search, trying broader search for '{query}'")
+                # Get all nodes and filter in Python for more flexibility
+                all_nodes_query = """
+                    MATCH (n)
+                    WHERE n.graphId = $graph_id
+                    RETURN elementId(n) as node_id, 
+                           n.name as name, 
+                           n.text as text,
+                           n.topicID as topicID,
+                           labels(n) as labels,
+                           properties(n) as props
+                    LIMIT 200
+                """
+                
+                all_nodes_result = session.run(all_nodes_query, {"graph_id": graph_id})
+                query_lower = query.lower()
+                
+                for record in all_nodes_result:
+                    # Check all string properties
+                    node_props = record.get("props", {})
+                    found = False
+                    
+                    for prop_value in node_props.values():
+                        if prop_value and isinstance(prop_value, str):
+                            if query_lower in str(prop_value).lower():
+                                found = True
+                                break
+                    
+                    # Also check name, text, topicID directly
+                    if not found:
+                        if record.get("name") and query_lower in str(record["name"]).lower():
+                            found = True
+                        elif record.get("text") and query_lower in str(record["text"]).lower():
+                            found = True
+                        elif record.get("topicID") and query_lower in str(record["topicID"]).lower():
+                            found = True
+                    
+                    if found:
+                        node_ids.append(record["node_id"])
+                        logger.debug(f"Found matching node (broad search): {record.get('name', 'unnamed')} (ID: {record['node_id']})")
+                
+                logger.info(f"Broad search for '{query}': found {len(node_ids)} total nodes")
+            
+            return node_ids
+    except Exception as e:
+        logger.error(f"Error in search_graph_nodes: {str(e)}")
+        raise
+    finally:
+        driver.close()
+
+
+def generate_embedding(text: str) -> List[float]:
+    """
+    Generate embedding vector for given text using OpenAI's embedding model.
+    
+    Args:
+        text: Text to embed
+        
+    Returns:
+        List of floats representing the embedding vector
+    """
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+    
+    try:
+        # Use OpenAI's text-embedding-3-small model (cheaper and fast)
+        response = openai.embeddings.create(
+            input=text,
+            model="text-embedding-3-small"
+        )
+        
+        embedding = response.data[0].embedding
+        logger.info(f"Generated embedding of length {len(embedding)} for text: {text[:50]}...")
+        
+        return embedding
+    except Exception as e:
+        logger.error(f"Error generating embedding: {str(e)}")
+        raise
+
+
+def store_node_embeddings(graph_id: str):
+    """
+    Generate and store embeddings for all nodes in a graph.
+    This should be called after PDF processing completes.
+    
+    Args:
+        graph_id: The graph ID to process
+    """
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            # Get all nodes that need embeddings
+            result = session.run("""
+                MATCH (n)
+                WHERE n.graphId = $graph_id
+                AND n.embedding IS NULL
+                RETURN elementId(n) as node_id, 
+                       n.name as name,
+                       n.text as text,
+                       n.description as description,
+                       labels(n) as labels
+            """, {"graph_id": graph_id})
+            
+            nodes = list(result)
+            logger.info(f"Processing embeddings for {len(nodes)} nodes in graph {graph_id}")
+            
+            for record in nodes:
+                node_id = record["node_id"]
+                
+                # Construct text to embed (combine available fields)
+                text_parts = []
+                if record.get("name"):
+                    text_parts.append(str(record["name"]))
+                if record.get("text"):
+                    text_parts.append(str(record["text"]))
+                if record.get("description"):
+                    text_parts.append(str(record["description"]))
+                if record.get("labels"):
+                    text_parts.append(f"Type: {', '.join(record['labels'])}")
+                
+                if not text_parts:
+                    logger.warning(f"Skipping node {node_id} - no text content found")
+                    continue  # Skip nodes with no text content
+                
+                # Combine text parts with spaces (more natural for embeddings)
+                combined_text = " ".join(text_parts)
+                
+                try:
+                    # Generate embedding
+                    embedding = generate_embedding(combined_text)
+                    
+                    # Store embedding in Neo4j as a list
+                    session.run("""
+                        MATCH (n)
+                        WHERE elementId(n) = $node_id AND n.graphId = $graph_id
+                        SET n.embedding = $embedding
+                    """, {
+                        "node_id": node_id,
+                        "graph_id": graph_id,
+                        "embedding": embedding
+                    })
+                    
+                    logger.info(f"Stored embedding for node {node_id} (name: {record.get('name', 'unnamed')})")
+                except Exception as e:
+                    logger.error(f"Error generating/storing embedding for node {node_id}: {str(e)}")
+                    continue  # Continue with next node if this one fails
+            
+            logger.info(f"Completed embedding generation for graph {graph_id}")
+            
+    except Exception as e:
+        logger.error(f"Error storing node embeddings: {str(e)}")
+        raise
+    finally:
+        driver.close()
+
+
+def cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
+    """Calculate cosine similarity between two vectors."""
+    vec1_arr = np.array(vec1)
+    vec2_arr = np.array(vec2)
+    
+    dot_product = np.dot(vec1_arr, vec2_arr)
+    norm1 = np.linalg.norm(vec1_arr)
+    norm2 = np.linalg.norm(vec2_arr)
+    
+    if norm1 == 0 or norm2 == 0:
+        return 0.0
+    
+    return float(dot_product / (norm1 * norm2))
+
+
+def semantic_search_graph_nodes(graph_id: str, query: str, top_k: int = 10) -> List[Tuple[str, float]]:
+    """
+    Perform semantic search using embeddings.
+    Automatically generates embeddings if they don't exist.
+    
+    Args:
+        graph_id: The graph ID to search within
+        query: Search query string
+        top_k: Number of top results to return
+        
+    Returns:
+        List of tuples (node_id, similarity_score) sorted by relevance
+    """
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            # First, check if any nodes have embeddings
+            embedding_check = session.run("""
+                MATCH (n)
+                WHERE n.graphId = $graph_id
+                RETURN count(n) as total_nodes,
+                       count(n.embedding) as nodes_with_embeddings
+            """, {"graph_id": graph_id})
+            
+            check_record = embedding_check.single()
+            total_nodes = check_record["total_nodes"] if check_record else 0
+            nodes_with_embeddings = check_record["nodes_with_embeddings"] if check_record else 0
+            
+            # If no embeddings exist, generate them automatically
+            if nodes_with_embeddings == 0 and total_nodes > 0:
+                logger.info(f"No embeddings found for graph {graph_id}. Generating embeddings for {total_nodes} nodes...")
+                driver.close()  # Close current connection
+                store_node_embeddings(graph_id)  # This will create a new connection
+                driver = get_driver()  # Reopen connection
+                logger.info(f"Embeddings generated. Proceeding with semantic search...")
+        
+        # Generate embedding for search query
+        query_embedding = generate_embedding(query)
+        
+        with driver.session() as session:
+            # Get all nodes with embeddings
+            result = session.run("""
+                MATCH (n)
+                WHERE n.graphId = $graph_id
+                AND n.embedding IS NOT NULL
+                RETURN elementId(n) as node_id, 
+                       n.embedding as embedding,
+                       n.name as name,
+                       labels(n) as labels
+            """, {"graph_id": graph_id})
+            
+            # Calculate similarity for each node
+            similarities = []
+            nodes_with_embeddings = 0
+            for record in result:
+                node_id = record["node_id"]
+                node_embedding = record["embedding"]
+                
+                # Handle case where embedding might be stored as a string or in wrong format
+                if node_embedding is None:
+                    logger.warning(f"Node {node_id} has null embedding, skipping")
+                    continue
+                
+                # Convert to list if it's stored as a string or other format
+                if isinstance(node_embedding, str):
+                    try:
+                        import json
+                        node_embedding = json.loads(node_embedding)
+                    except:
+                        logger.warning(f"Node {node_id} has invalid embedding format, skipping")
+                        continue
+                
+                # Ensure embedding is a list of floats
+                if not isinstance(node_embedding, list):
+                    logger.warning(f"Node {node_id} embedding is not a list, skipping")
+                    continue
+                
+                # Validate embedding dimensions match
+                if len(node_embedding) != len(query_embedding):
+                    logger.warning(f"Node {node_id} embedding dimension mismatch ({len(node_embedding)} vs {len(query_embedding)}), skipping")
+                    continue
+                
+                try:
+                    similarity = cosine_similarity(query_embedding, node_embedding)
+                    similarities.append((node_id, similarity))
+                    nodes_with_embeddings += 1
+                    logger.debug(f"Node {record.get('name', 'unnamed')}: similarity = {similarity:.3f}")
+                except Exception as e:
+                    logger.warning(f"Error calculating similarity for node {node_id}: {str(e)}")
+                    continue
+            
+            # Sort by similarity (descending) and get top_k
+            similarities.sort(key=lambda x: x[1], reverse=True)
+            top_results = similarities[:top_k]
+            
+            logger.info(f"Semantic search for '{query}': found {nodes_with_embeddings} nodes with embeddings, returning top {len(top_results)}")
+            
+            return top_results
+            
+    except Exception as e:
+        logger.error(f"Error in semantic_search_graph_nodes: {str(e)}")
+        raise
+    finally:
+        driver.close()

@@ -1,16 +1,21 @@
-from fastapi import FastAPI, UploadFile, HTTPException, Query
+from fastapi import FastAPI, UploadFile, HTTPException, Query, Body
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
+from typing import Dict, Optional
 import shutil
 import os
 import uuid
+import time
 from neo4j import GraphDatabase
 from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
-from helpers import chat_generate_cypher, generate_questions, generate_questions_with_answers, remove_code_block_markers, showGraph, get_driver
+from helpers import (chat_generate_cypher, chat_generate_conversation_response, generate_questions, 
+                  generate_questions_with_answers, generate_langchain_questions, remove_code_block_markers, 
+                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
+from pydantic import BaseModel
 
 # Load environment variables
 load_dotenv(".env")
@@ -38,7 +43,8 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 @app.post("/process-pdf")
 async def process_pdf(
     file: UploadFile,
-    graph_id: str = Query(None, description="Optional graph ID to update. If not provided, a new graph will be created.")
+    graph_id: str = Query(None, description="Optional graph ID to update. If not provided, a new graph will be created."),
+    subject: Optional[str] = Query(None, description="Optional subject type: 'math', 'science', 'english', 'history'. If not provided, will be classified from text.")
 ):
     file_path = None
     try:
@@ -100,6 +106,17 @@ async def process_pdf(
             graph_id = str(uuid.uuid4())
             logger.info(f"Generated new graph_id: {graph_id}")
         
+        # Handle subject classification and storage (after graph_id is determined)
+        from helpers import classify_document_subject, store_graph_metadata
+        if subject:
+            # Normalize subject to lowercase
+            subject = subject.lower()
+            # Validate subject
+            valid_subjects = ['math', 'science', 'english', 'history', 'default']
+            if subject not in valid_subjects:
+                logger.warning(f"Invalid subject '{subject}', will classify from text")
+                subject = None
+        
         # Save uploaded file
         file_path = os.path.join(UPLOAD_DIR, file.filename)
         logger.info(f"Saving file to: {file_path}")
@@ -115,6 +132,19 @@ async def process_pdf(
         except Exception as e:
             logger.error(f"Error parsing PDF: {str(e)}")
             raise ValueError(f"Error parsing PDF: {str(e)}")
+
+        # If subject not provided, classify from text
+        if not subject:
+            logger.info("Classifying subject from text content")
+            subject = classify_document_subject(text_content)
+        
+        # Store subject metadata if we have a subject
+        if subject:
+            try:
+                store_graph_metadata(graph_id, subject)
+                logger.info(f"Stored subject metadata: {subject} for graph {graph_id}")
+            except Exception as e:
+                logger.warning(f"Could not store subject metadata: {str(e)}")
 
         # Split text into chunks
         text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=150)
@@ -133,8 +163,8 @@ async def process_pdf(
 
             for chunk_idx, chunk in enumerate(batch, start=i):
                 try:
-                    # Generate and execute Cypher query with graph_id
-                    cypher_query = chat_generate_cypher(chunk, global_schema, graph_id)
+                    # Generate and execute Cypher query with graph_id and subject
+                    cypher_query = chat_generate_cypher(chunk, global_schema, graph_id, subject=subject)
                     if cypher_query:
                         cypher_query = remove_code_block_markers(cypher_query)
                         neo4j_handler.execute_cypher(cypher_query)
@@ -152,6 +182,16 @@ async def process_pdf(
         if file_path and os.path.exists(file_path):
             os.remove(file_path)  # Remove uploaded file after processing
         logger.info("Cleanup completed")
+
+        # Generate embeddings for the processed graph
+        try:
+            from helpers import store_node_embeddings
+            logger.info(f"Generating embeddings for graph {graph_id}")
+            store_node_embeddings(graph_id)
+            logger.info(f"Embeddings generated successfully for graph {graph_id}")
+        except Exception as embedding_error:
+            logger.error(f"Error generating embeddings: {str(embedding_error)}")
+            # Don't fail the whole request if embedding generation fails
 
         action_type = "updated" if graph_id else "created"
         response_data = {
@@ -187,18 +227,218 @@ async def process_pdf(
             }
         )
 
+
+@app.post("/generate-conversation-response")
+async def generate_conversation_response(
+    user_input: str = Query(..., description="The user's question or prompt for the assistant."),
+    graph_id: str = Query(..., description="The unique identifier of the graph to use for context.")
+):
+    try:
+        # Validate graph_id exists
+        uri = os.getenv("NEO4J_URI")
+        username = os.getenv("NEO4J_USERNAME")
+        password = os.getenv("NEO4J_PASSWORD")
+        if not all([uri, username, password]):
+            raise ValueError("Missing Neo4j credentials in environment variables")
+        neo4j_handler = Neo4jHandler(uri, username, password)
+        with neo4j_handler.driver.session() as session:
+            result = session.run(
+                """
+                MATCH (n) WHERE n.graphId = $graph_id RETURN count(n) as node_count
+                """, {"graph_id": graph_id}
+            )
+            record = result.single()
+            if not record or record["node_count"] == 0:
+                raise ValueError(f"Graph with ID {graph_id} not found")
+        neo4j_handler.close()
+
+        # Prepare a fresh schema (not strictly needed for chat_generate_conversation_response, but for consistency)
+
+        # Call the LLM-powered conversation response generator
+        response = chat_generate_conversation_response(user_input, graph_id)
+        return JSONResponse({
+            "status": "success",
+            "message": response,
+            "graph_id": graph_id
+        })
+    except Exception as e:
+        logger.error(f"Error generating conversation response: {str(e)}")
+        return JSONResponse(
+            status_code=500,
+            content={
+                "status": "error",
+                "detail": str(e),
+                "type": type(e).__name__
+            }
+        )
+
+@app.post("/chat")
+async def chat(
+    user_input: str = Query(..., description="The user's question or prompt for the assistant."),
+    graph_id: str = Query(..., description="The unique identifier of the graph to use for context.")
+):
+    """
+    Chat endpoint - alias for /generate-conversation-response
+    This endpoint is provided for frontend compatibility.
+    """
+    try:
+        # Validate graph_id exists
+        uri = os.getenv("NEO4J_URI")
+        username = os.getenv("NEO4J_USERNAME")
+        password = os.getenv("NEO4J_PASSWORD")
+        if not all([uri, username, password]):
+            raise ValueError("Missing Neo4j credentials in environment variables")
+        neo4j_handler = Neo4jHandler(uri, username, password)
+        with neo4j_handler.driver.session() as session:
+            result = session.run(
+                """
+                MATCH (n) WHERE n.graphId = $graph_id RETURN count(n) as node_count
+                """, {"graph_id": graph_id}
+            )
+            record = result.single()
+            if not record or record["node_count"] == 0:
+                raise ValueError(f"Graph with ID {graph_id} not found")
+        neo4j_handler.close()
+
+        # Call the LLM-powered conversation response generator
+        response = chat_generate_conversation_response(user_input, graph_id)
+        return JSONResponse({
+            "status": "success",
+            "message": response,
+            "graph_id": graph_id
+        })
+    except Exception as e:
+        logger.error(f"Error generating chat response: {str(e)}")
+        return JSONResponse(
+            status_code=500,
+            content={
+                "status": "error",
+                "detail": str(e),
+                "type": type(e).__name__
+            }
+        )
+
+
 @app.get("/view-graph")
 async def view_graph(graph_id: str = Query(..., description="The unique identifier of the graph to view")):
     try:
         graph = showGraph(graph_id)
+        # Get subject metadata for the graph
+        from helpers import get_graph_subject
+        subject = get_graph_subject(graph_id) or 'default'
+        
         return JSONResponse({
             "status": "success",
             "graph": graph,
-            "graph_id": graph_id
+            "graph_id": graph_id,
+            "subject": subject
         })
     except Exception as e:
         logger.error(f"Error viewing graph: {e}")
-        raise HTTPException(status_code=500, detail=str(e)) 
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/graph-subject")
+async def get_graph_subject_endpoint(graph_id: str = Query(..., description="The unique identifier of the graph")):
+    """
+    Get the subject type for a graph.
+    Returns the subject (math, science, english, history, or default) which can be used
+    by the frontend to determine node color mappings.
+    """
+    try:
+        from helpers import get_graph_subject
+        subject = get_graph_subject(graph_id) or 'default'
+        
+        return JSONResponse({
+            "status": "success",
+            "graph_id": graph_id,
+            "subject": subject
+        })
+    except Exception as e:
+        logger.error(f"Error getting graph subject: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/search-graph")
+async def search_graph(
+    graph_id: str = Query(..., description="The unique identifier of the graph to search"),
+    query: str = Query(..., description="Search query string")
+):
+    """
+    Basic keyword search in the knowledge graph.
+    Searches node names and descriptions for matching terms.
+    """
+    try:
+        from helpers import search_graph_nodes
+        
+        results = search_graph_nodes(graph_id, query)
+        
+        return JSONResponse({
+            "status": "success",
+            "query": query,
+            "node_ids": results,
+            "count": len(results)
+        })
+    except Exception as e:
+        logger.error(f"Error searching graph: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/semantic-search-graph")
+async def semantic_search_graph(
+    graph_id: str = Query(..., description="The unique identifier of the graph to search"),
+    query: str = Query(..., description="Search query string"),
+    top_k: int = Query(10, description="Number of top results to return")
+):
+    """
+    Semantic search in the knowledge graph using embeddings.
+    Finds nodes by meaning similarity, not just keyword matching.
+    """
+    try:
+        from helpers import semantic_search_graph_nodes
+        
+        results = semantic_search_graph_nodes(graph_id, query, top_k)
+        
+        # Extract just the node IDs for frontend highlighting
+        node_ids = [node_id for node_id, _ in results]
+        
+        # Include similarity scores for debugging/ranking
+        detailed_results = [
+            {"node_id": node_id, "similarity": similarity}
+            for node_id, similarity in results
+        ]
+        
+        return JSONResponse({
+            "status": "success",
+            "query": query,
+            "node_ids": node_ids,
+            "detailed_results": detailed_results,
+            "count": len(node_ids)
+        })
+    except Exception as e:
+        logger.error(f"Error in semantic search: {e}")
+        logger.exception("Full traceback:")
+        raise HTTPException(status_code=500, detail=f"Semantic search failed: {str(e)}")
+
+
+@app.post("/generate-embeddings")
+async def generate_embeddings_endpoint(
+    graph_id: str = Query(..., description="The graph ID to generate embeddings for")
+):
+    """
+    Generate and store embeddings for all nodes in a graph.
+    This should be called after PDF processing or periodically.
+    """
+    try:
+        from helpers import store_node_embeddings
+        
+        store_node_embeddings(graph_id)
+        
+        return JSONResponse({
+            "status": "success",
+            "message": f"Embeddings generated for graph {graph_id}"
+        })
+    except Exception as e:
+        logger.error(f"Error generating embeddings: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/generate-questions")
 async def get_questions(graph_id: str = Query(..., description="The unique identifier of the graph to generate questions from")):
@@ -214,24 +454,104 @@ async def get_questions(graph_id: str = Query(..., description="The unique ident
         logger.error(f"Error generating questions: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/generate-questions-with-answers")
-async def get_questions_with_answers(graph_id: str = Query(..., description="The unique identifier of the graph to generate questions and answers from")):
+@app.post("/questions/{graph_id}")
+def get_questions(
+    graph_id: str,
+    user_id: Optional[str] = Query(None, description="Optional user ID to tailor questions to their progress."),
+    length: int = Query(5, enum=[5, 10, 15], description="Number of questions to generate."),
+    use_langchain: bool = Query(True, description="Use LangChain-backed generator."),
+    question_type: Optional[str] = Query(None, description="Filter by question type: 'mcq', 'tf', 'open_ended', or None for random mix."),
+    format: Optional[str] = Query(None, description="Alternative parameter name for question_type (same as question_type)."),
+):
+    """Get all questions with answers for a given graph"""
+    driver = None
     try:
-        # Generate questions with answers (function handles its own connection)
-        qa_pairs = generate_questions_with_answers(graph_id)
+        # First verify the graph exists - use same method as showGraph for consistency
+        driver = get_driver()
+        with driver.session() as session:
+            # Use a more robust check that matches showGraph's approach
+            result = session.run("""
+                MATCH (n) 
+                WHERE n.graphId = $graph_id 
+                RETURN count(n) as node_count
+            """, {"graph_id": graph_id})
+            record = result.single()
+            if not record or record["node_count"] == 0:
+                logger.error(f"Graph {graph_id} not found (0 nodes with this graphId)")
+                raise HTTPException(status_code=404, detail=f"Graph {graph_id} not found")
 
-        # Format the response
-        formatted_qa = [{"question": q, "answer": a} for q, a in qa_pairs]
+            logger.info(f"Found graph {graph_id} with {record['node_count']} nodes")
 
-        return JSONResponse({
-            "status": "success",
-            "qa_pairs": formatted_qa,
-            "graph_id": graph_id
-        })
+        # Close the driver before generating questions (they create their own connections)
+        if driver:
+            driver.close()
+            driver = None
 
+        # Fetch user progress if user_id is provided (this creates its own driver)
+        progress = {}
+        if user_id:
+            logger.info(f"Fetching progress for user {user_id}")
+            progress = get_user_progress(user_id, graph_id)
+
+        # Generate questions (these functions handle their own driver connections)
+        if use_langchain:
+            # Support both 'question_type' and 'format' parameters (format is alias from frontend)
+            question_type_value = question_type or format
+            logger.info(f"Received question_type='{question_type}', format='{format}', combined value='{question_type_value}'")
+            
+            question_type_filter = question_type_value.lower().strip() if question_type_value else None
+            
+            # Map common frontend values to backend values
+            if question_type_filter:
+                # Normalize the question type - handle all possible variations
+                # Mixed/Random variations (should result in None for random mix)
+                if question_type_filter in ["mixed", "random", "all", "any", "none", ""]:
+                    question_type_filter = None  # Random mix of all types
+                # True/False variations
+                elif question_type_filter in ["true_false", "truefalse", "true-false", "true/false", "true false", "tf", "t/f"]:
+                    question_type_filter = "tf"
+                # Multiple Choice variations
+                elif question_type_filter in ["multiple_choice", "multiplechoice", "multiple-choice", "multiple/choice", "multiple choice", "mcq", "mc"]:
+                    question_type_filter = "mcq"
+                # Open-ended variations
+                elif question_type_filter in ["open_ended", "openended", "open-ended", "open/ended", "open ended", "oe"]:
+                    question_type_filter = "open_ended"
+                # If it's already one of the standard values, keep it
+                elif question_type_filter in ["tf", "mcq", "open_ended"]:
+                    pass  # Already correct
+                else:
+                    logger.warning(f"Unknown question type '{question_type_filter}', defaulting to random mix")
+                    question_type_filter = None
+            
+            if question_type_filter:
+                logger.info(f"Using LangChain to generate {question_type_filter} questions for graph {graph_id}")
+            else:
+                logger.info(f"Using LangChain to generate random mix of questions for graph {graph_id}")
+            questions = generate_langchain_questions(graph_id, progress_dict=progress, num_questions=length, question_type=question_type_filter)
+        else:
+            logger.info(f"Using legacy method to generate questions for graph {graph_id}")
+            questions = generate_questions_with_answers(graph_id)
+
+        if not questions:
+            logger.warning(f"No questions generated for graph {graph_id}")
+            return {"questions": [], "warning": "No questions could be generated"}
+
+        logger.info(f"Successfully generated {len(questions)} questions")
+        return {"questions": questions}
+
+    except HTTPException as he:
+        raise he
     except Exception as e:
-        logger.error(f"Error generating questions with answers: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error generating questions for graph {graph_id}: {str(e)}")
+        logger.exception("Full traceback:")
+        raise HTTPException(status_code=500, detail=f"Failed to generate questions: {str(e)}")
+    finally:
+        # Only close if we still have a driver (not closed earlier)
+        if driver:
+            try:
+                driver.close()
+            except Exception as e:
+                logger.warning(f"Error closing driver: {str(e)}")
 
 @app.get("/list-graphs")
 async def list_graphs():
@@ -299,6 +619,35 @@ async def delete_graph(graph_id: str = Query(..., description="The unique identi
         
     except Exception as e:
         logger.error(f"Error deleting graph: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+class VerifyAnswerRequest(BaseModel):
+    userId: str
+    conceptId: str
+    isRetry: bool
+    question: str
+    userAnswer: str
+    correctAnswer: str
+
+@app.post("/verify-answer")
+async def verify_answer(request: VerifyAnswerRequest):
+    try:
+        # This will be implemented in the next steps
+        is_correct, feedback, follow_up_question = await verify_user_answer(
+            request.question, request.userAnswer, request.correctAnswer
+        )
+
+        # Update confidence score
+        await update_confidence_score(request.userId, request.conceptId, is_correct, request.isRetry)
+
+        return JSONResponse({
+            "status": "success",
+            "isCorrect": is_correct,
+            "feedback": feedback,
+            "followUpQuestion": follow_up_question
+        })
+    except Exception as e:
+        logger.error(f"Error verifying answer: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/")

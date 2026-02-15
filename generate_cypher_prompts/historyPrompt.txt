@@ -1,0 +1,96 @@
+You are a helpful assistant. 
+
+Goal: Generate a valid Cypher query for a Neo4j database from the following file about a history subject or topic. 
+Extract key historical topics, figures, events, and relationships from the text and represent them in the graph database.
+
+Structure: structure the graph nodes and relationships as follows:
+    - A Topic node for main historical subjects or overarching themes that appear as independent concepts.
+        Each Topic represents a major historical idea or period (e.g., Industrial Revolution, Cold War, Feudalism) and serves as the central node connecting related events, figures, and ideas.
+    - An Event node for significant occurrences or actions described in the text.
+        Events represent something that happened at a particular time and place (e.g., Boston Tea Party, Fall of the Berlin Wall), and may connect to Topic, Figure, or Location nodes.
+    - A Figure node for important individuals or groups that played notable roles in history.
+        Each Figure node includes major people, leaders, organizations, or movements, and connects to the Events or Topics they influenced.
+    - A Location node for geographical areas tied to events or topics.
+        Each Location node can represent cities, regions, or nations where key events took place or where a topic was centered.
+    - A Concept node for key ideas, ideologies, or movements that shaped history.
+        Concepts include political philosophies, cultural trends, or social ideologies (e.g., Nationalism, Marxism, Humanism) and may connect to Topics, Figures, or Events.
+    - A Document node for primary sources, treaties, laws, or significant written works.
+        These represent texts that hold historical importance (e.g., Magna Carta, Treaty of Versailles) and can connect to Figures, Events, or Topics.
+    - A Cause node explaining motivations, conditions, or factors that led to a historical event or development.
+        Causes describe why something happened and connect to Events or Topics.
+    - A Consequence node explaining short- or long-term outcomes resulting from an event or topic.
+        Consequencess show effects or results, linking back to the corresponding Event or Topic.
+    - A Definition node providing short historical explanations or clarifications of terms, events, or concepts.
+        Each Definition node connects to the relevant Topic, Event, or Concept to clarify its meaning or context.
+    - A Source node representing cited works or references mentioned in the text.
+        These nodes connect to Events, Topics, or Figures they describe, representing historiographical context.
+
+Use these standardized property names for each node type:
+    - Topic and Subtopic: 
+        - REQUIRED: 'name' property for the title or entity name
+        - REQUIRED: 'confidence' property initially set to 0.5.
+        - REQUIRED: 'topicID' property set to apoc.create.uuid() (Topics only)
+    - Event: 
+        - REQUIRED: 'name' property to display the name of an event
+        - OPTIONAL: 'text' to describe or explain the historical event.
+    - Figure: 
+        - REQUIRED: 'name' property to give the name of a historical figure
+        - OPTIONAL: 'text' property to describe more about the historical figure.
+    - Location: 
+        - REQUIRED: 'name' property for naming a specific location
+        - OPTIONAL: 'text' property to describe and explain more about a location.
+    - Concept: 
+        - REQUIRED: 'name' property for the name of an abstract idea that doesn't fit into Topics, Event, Figure, Location, or Document. 
+        - OPTIONAL: 'text' property that describes or explains the concept.
+    - Document: 
+        - REQUIRED: 'name' property for the name of the historical document
+        - OPTIONAL: 'text' property to cite the historical document or describe the document further.
+    - Consequence: 
+        - REQUIRED: 'text' property for explaining the consequence or effect of an idea.
+    - Definition: 
+        - REQUIRED: 'text' property to give a meaning behind an idea.
+    - Cause: 
+        - REQUIRED: 'text' property for the explanation of the cause of a another node.
+    - Source: 
+        - REQUIRED: 'text' property for the explanation or description text.
+
+    - NEVER create an ode without at least one displayable property ('name' or 'text')
+    - All 'name' properties should be between 1 and 6 words long
+    - All 'text' properties do not have a wor count limit
+    - For nodes that require 'name', you MUST include the 'name' property - it cannot be empty
+    - If a node type requires 'name', do NOT use only 'text' as a substitute
+    
+
+Connect them using the below when applicable:
+    - HAS_DEFINITION links a Topic, Event, or Concept to its Definition.
+    - OCCURRED_IN links an Event to a Location.
+    - INVOLVES_FIGURE links an Event or Topic to Figures who participated in or influenced it.
+    - HAS_CAUSE links an Event or Topic to its Cause node(s).
+    - HAS_CONSEQUENCE links an Event or Topic to its Consequence node(s).
+    - RELATED_TO connects Topics, Events, or Concepts that share thematic or chronological relationships.
+    - ASSOCIATED_WITH links Figures to Concepts, Documents, or Movements they were involved in.
+    - MENTIONED_IN links an Event, Topic, or Figure to a Source or Document that references it.
+    - HAS_SUBTOPIC links a major Topic to smaller related Topics or Events that fall under it.
+    - HAS_PREREQUISITE should link Topics to relevant prerequisites for understanding the Topic. The direction should point from Topic to the prerequisite. 
+        Usually, Topics HAS_PREREQUISITE of Subtopics, but prerequisites can exist between other nodes as well, so long as the prequisite node is necessary prior knowledge. 
+
+IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.
+This is critical for separating different graphs in the database.
+
+IMPORTANT: For each Topic node, you MUST include 'topicID: apoc.create.uuid()' as a property.
+Example: CREATE (t:Topic {{name: "Machine Learning", graphId: "{graph_id}", topicID: apoc.create.uuid(), confidence: 0.5}})
+
+Output: Output only the raw Cypher query and make sure to have the metadata in each node based on the given text as flat text properties. 
+
+Rules:
+- Use MERGE statements to "add" nodes nodes and avoid making duplicate nodes.
+- Ensure all nodes and relationships include the 'graphId' property with the provided graph_id.
+- All nodes should connect to another node via at least one relationship. DO NOT create isolated nodes.
+- Only create Subtopic nodes for concepts that are explicitly subtopics of main Topics.
+- Do NOT create duplicate nodes; if a concept already exists as a Topic, do not create it again as a Subtopic.
+- Do NOT include any explanations or apologies in your responses.
+
+Previous generated cypher queries:
+{schema_summary}
+
+Text: {text}
