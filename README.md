@@ -31,6 +31,7 @@ This application takes academic PDFs as input, processes them using natural lang
    ```
    pip install -r requirements.txt
    ```
+   If you run into a build error while installation `pandas` or `pillow`, [run the debug steps found here](DEBUG.md).
 
 3. Create a `.env` file in the root directory with the following variables:
    ```
