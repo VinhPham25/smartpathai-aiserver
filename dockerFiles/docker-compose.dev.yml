@@ -11,7 +11,7 @@ services:
       bash -lc "
       npx concurrently
       \"cd /app/server && npx ts-node-dev --respawn --transpile-only --project tsconfig.json index.ts\"
-      \"cd /app && npm run dev:client -- --host 0.0.0.0 --port ${CLIENT_PORT:-5173} --strictPort\"
+      \"cd /app && npm run dev:client -- --host 0.0.0.0 --port ${CLIENT_PORT} --strictPort\"
       "
 
   ai-server:
