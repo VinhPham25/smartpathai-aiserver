@@ -88,6 +88,55 @@ def store_graph_metadata(graph_id: str, subject: str):
     finally:
         driver.close()
 
+def ensure_center_based_structure(graph_id: str, neo4j_handler) -> None:
+    """
+    Light post-processing (run once after all chunks): one center, default size, connect orphans.
+    """
+    with neo4j_handler.driver.session() as session:
+        r = session.run("""
+            MATCH (c:Topic) WHERE c.graphId = $graph_id AND c.isCenter = true
+            WITH count(c) AS cnt, collect(c)[0] AS one
+            RETURN cnt, CASE WHEN cnt = 1 THEN elementId(one) ELSE null END AS center_id
+        """, {"graph_id": graph_id})
+        row = r.single()
+        count = row["cnt"] if row else 0
+        center_id = row["center_id"] if row and row["center_id"] else None
+
+        if count != 1:
+            session.run("MATCH (n) WHERE n.graphId = $graph_id SET n.isCenter = false", {"graph_id": graph_id})
+            session.run("MATCH (t:Topic) WHERE t.graphId = $graph_id SET t.size = 0.5", {"graph_id": graph_id})
+            pick = session.run("""
+                MATCH (t:Topic) WHERE t.graphId = $graph_id
+                WITH t ORDER BY size([(t)-[]-() | 1]) DESC LIMIT 1
+                RETURN elementId(t) AS center_id
+            """, {"graph_id": graph_id}).single()
+            if pick and pick["center_id"]:
+                center_id = pick["center_id"]
+                session.run(
+                    "MATCH (c) WHERE elementId(c) = $cid SET c.isCenter = true, c.size = 1.0",
+                    {"cid": center_id},
+                )
+
+        if center_id:
+            session.run(
+                "MATCH (t:Topic) WHERE t.graphId = $gid AND elementId(t) <> $cid SET t.isCenter = false",
+                {"gid": graph_id, "cid": center_id},
+            )
+        session.run("MATCH (n) WHERE n.graphId = $graph_id AND n.size IS NULL SET n.size = 0.5", {"graph_id": graph_id})
+
+        if center_id:
+            reachable = session.run("""
+                MATCH (center) WHERE elementId(center) = $cid
+                OPTIONAL MATCH (center)-[*..15]-(r)
+                WITH collect(DISTINCT elementId(r)) AS ids
+                RETURN ids
+            """, {"cid": center_id}).single()
+            ids = {x for x in (reachable.get("ids") or []) if x} | {center_id} if reachable else {center_id}
+            session.run("""
+                MATCH (center) WHERE elementId(center) = $cid
+                MATCH (n) WHERE n.graphId = $gid AND n <> center AND NOT elementId(n) IN $ids
+                MERGE (center)-[r:RELATED_TO]->(n) SET r.graphId = $gid
+            """, {"cid": center_id, "gid": graph_id, "ids": list(ids)})
 
 def classify_document_subject(text: str) -> str:
     """
@@ -177,7 +226,37 @@ def load_prompt_file(subject: str) -> str:
         raise
 
 
-def chat_generate_cypher(text, global_schema, graph_id, subject: Optional[str] = None):
+def extract_center_name_from_chunk(first_chunk: str) -> Optional[str]:
+    """
+    Extract a single main-topic phrase from the first chunk of a document.
+    Used so all chunks can MERGE the same center Topic.
+    Returns None on failure or empty input.
+    """
+    if not first_chunk or not first_chunk.strip():
+        return None
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        logger.warning("OpenAI API key not found, cannot extract center name")
+        return None
+    openai.api_key = api_key
+    sample = (first_chunk[:3000] + "...") if len(first_chunk) > 3000 else first_chunk
+    try:
+        response = openai.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": (
+                "From the following text (first section of a document), output a single short phrase "
+                "that is the main topic or document title (e.g. 'Introduction to Artificial Intelligence' or 'Linear Algebra'). "
+                "Output only that phrase, no quotes or explanation.\n\n" + sample
+            )}],
+        )
+        name = (response.choices[0].message.content or "").strip().strip('"\'')
+        return name if name else None
+    except Exception as e:
+        logger.warning(f"Could not extract center name from first chunk: {e}")
+        return None
+
+
+def chat_generate_cypher(text, global_schema, graph_id, subject: Optional[str] = None, center_name: Optional[str] = None):
     """
     Generate a Cypher query from text using subject-specific prompts.
     
@@ -187,6 +266,7 @@ def chat_generate_cypher(text, global_schema, graph_id, subject: Optional[str] =
         graph_id: The graph ID
         subject: Optional subject type (math, science, english, history). 
                  If not provided, will try to retrieve from graph metadata or classify from text.
+        center_name: Optional main-topic name from first chunk; when set, prompt tells model to MERGE that center and connect all nodes to it.
     """
     api_key = os.getenv('OPENAI_API_KEY')
     if not api_key:
@@ -220,12 +300,30 @@ def chat_generate_cypher(text, global_schema, graph_id, subject: Optional[str] =
         logger.error(f"Error loading prompt file for subject '{subject}': {str(e)}, using default")
         prompt_template = load_prompt_file('default')
     
-    # Format the prompt template with graph_id, schema_summary, and text
-    # The prompt templates use {graph_id}, {schema_summary}, and {text} as placeholders
+    # Build center instruction: reuse one center by name (from first chunk) or define it in this chunk.
+    if center_name and center_name.strip():
+        center_instruction = (
+            f'The center Topic is already defined. Use exactly this so the SAME node is reused (do not put topicID in MERGE): '
+            f'MERGE (center:Topic {{name: "{center_name.strip()}", graphId: "{graph_id}"}}) '
+            'ON CREATE SET center.topicID = apoc.create.uuid(), center.confidence = 0.5, center.isCenter = true, center.size = 1.0 '
+            'ON MATCH SET center.isCenter = true, center.size = 1.0. '
+            "Then connect every new node in this chunk to center (directly or via nodes already linked to center)."
+        )
+    else:
+        center_instruction = (
+            f'Define the single center Topic from the text (e.g. chapter or document title). '
+            f'Use MERGE (center:Topic {{name: <your choice>, graphId: "{graph_id}"}}) '
+            'ON CREATE SET center.topicID = apoc.create.uuid(), center.confidence = 0.5, center.isCenter = true, center.size = 1.0 '
+            'ON MATCH SET center.isCenter = true, center.size = 1.0. '
+            'Match only on name and graphId so the same center is reused in later chunks. Connect all nodes in this chunk to center.'
+        )
+
+    # Format the prompt template with graph_id, schema_summary, text, and center_instruction
     prompt = prompt_template.format(
         graph_id=graph_id,
         schema_summary=schema_summary,
-        text=text
+        text=text,
+        center_instruction=center_instruction
     )
     
     try:

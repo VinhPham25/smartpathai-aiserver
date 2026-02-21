@@ -11,7 +11,8 @@ from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
 from helpers import (chat_generate_cypher, chat_generate_conversation_response, generate_questions, 
                   generate_questions_with_answers, generate_langchain_questions, remove_code_block_markers, 
-                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress)
+                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress, 
+                  ensure_center_based_structure, extract_center_name_from_chunk)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
@@ -151,6 +152,16 @@ async def process_pdf(
         refined_chunks = text_splitter.split_text(text_content)
         logger.info(f"Split text into {len(refined_chunks)} chunks")
 
+        # Get center name from first chunk so all chunks MERGE the same center Topic
+        center_name = None
+        if refined_chunks:
+            try:
+                center_name = extract_center_name_from_chunk(refined_chunks[0])
+                if center_name:
+                    logger.info(f"Center name from first chunk: {center_name}")
+            except Exception as e:
+                logger.warning(f"Could not extract center name from first chunk: {e}")
+
         # Process chunks in batches
         batch_size = 10
         total_chunks = len(refined_chunks)
@@ -163,8 +174,8 @@ async def process_pdf(
 
             for chunk_idx, chunk in enumerate(batch, start=i):
                 try:
-                    # Generate and execute Cypher query with graph_id and subject
-                    cypher_query = chat_generate_cypher(chunk, global_schema, graph_id, subject=subject)
+                    # Generate and execute Cypher query with graph_id, subject, and center_name
+                    cypher_query = chat_generate_cypher(chunk, global_schema, graph_id, subject=subject, center_name=center_name)
                     if cypher_query:
                         cypher_query = remove_code_block_markers(cypher_query)
                         neo4j_handler.execute_cypher(cypher_query)
@@ -176,6 +187,14 @@ async def process_pdf(
                     logger.error(f"Chunk content: {chunk[:200]}...")
                     failed_chunks.append({"chunk_idx": chunk_idx, "error": str(e)})
                     continue
+
+        # Post-process once after all chunks (safety net for center + orphans)
+        try:
+            ensure_center_based_structure(graph_id, neo4j_handler)
+            logger.info(f"Ensured center-based structure for graph {graph_id}")
+        except Exception as e:
+            logger.error(f"Error ensuring center-based structure: {str(e)}")
+            logger.error(f"Graph {graph_id} may not have a valid center-based structure")
 
         # Clean up
         neo4j_handler.close()

@@ -74,11 +74,19 @@ Connect them using the below when applicable:
     - HAS_PREREQUISITE should link Topics to relevant prerequisites for understanding the Topic. The direction should point from Topic to the prerequisite. 
         Usually, Topics HAS_PREREQUISITE of Subtopics, but prerequisites can exist between other nodes as well, so long as the prequisite node is necessary prior knowledge. 
 
+CENTER-BASED GRAPH (required):
+- The graph has exactly ONE main Topic that is the main idea of the whole document (e.g. the chapter title or primary subject). This is the CENTER node.
+- For this run: {center_instruction}
+- All other nodes branch FROM the center: prerequisites (HAS_PREREQUISITE from center), subtopics, definitions, and examples link to the center or to nodes already linked to the center. No separate clusters.
+- Set size by distance from center: center Topic size: 1.0; direct neighbors size: 0.7; one step farther size: 0.5; farther nodes size: 0.3 minimum. Give every node a size property.
+- Every node must connect (directly or through other nodes) to the center. No orphan nodes.
+
 IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.
 This is critical for separating different graphs in the database.
 
 IMPORTANT: For each Topic node, you MUST include 'topicID: apoc.create.uuid()' as a property.
-Example: CREATE (t:Topic {{name: "Machine Learning", graphId: "{graph_id}", topicID: apoc.create.uuid(), confidence: 0.5}})
+Example (center Topic - MERGE on name+graphId only): MERGE (t:Topic {{name: "Machine Learning", graphId: "{graph_id}"}}) ON CREATE SET t.topicID = apoc.create.uuid(), t.confidence = 0.5, t.isCenter = true, t.size = 1.0 ON MATCH SET t.isCenter = true, t.size = 1.0
+Example (other Topic): CREATE (t:Topic {{name: "Neural Networks", graphId: "{graph_id}", topicID: apoc.create.uuid(), confidence: 0.5, isCenter: false, size: 0.7}})
 
 Output: Output only the raw Cypher query and make sure to have the metadata in each node based on the given text as flat text properties. 
 
@@ -88,6 +96,11 @@ Rules:
 - All nodes should connect to another node via at least one relationship. DO NOT create isolated nodes.
 - Only create Subtopic nodes for concepts that are explicitly subtopics of main Topics.
 - Do NOT create duplicate nodes; if a concept already exists as a Topic, do not create it again as a Subtopic.
+- One Topic per graph is the center: set isCenter: true and size: 1.0 only on that main-idea Topic. 
+- All other Topics have isCenter: false or omit it, and smaller size.
+- Prerequisites branch from the center: the center Topic HAS_PREREQUISITE → prerequisite concepts. 
+- Attach prerequisites to the center or to subtopics of the center.
+- Always set a size property on every node (1.0 for center, 0.7 / 0.5 / 0.3 for others by distance from center).
 - Do NOT include any explanations or apologies in your responses.
 
 Previous generated cypher queries:
