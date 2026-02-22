@@ -4,8 +4,10 @@ services:
       context: ./Smart-Path-AI
       dockerfile: Dockerfile
     depends_on:
-      - ai-server
-      - mongo
+      ai-server:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
     environment:
       PORT: 4000
       CLIENT_PORT: 5173
@@ -22,6 +24,9 @@ services:
     ports:
       - "4000:4000"
       - "5173:5173"
+    networks:
+      - app_net
+      - data_net
     restart: unless-stopped
 
   ai-server:
@@ -35,6 +40,14 @@ services:
       NEO4J_PASSWORD: ${NEO4J_PASSWORD:?NEO4J_PASSWORD must be set}
     ports:
       - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(); s.settimeout(2); s.connect(('127.0.0.1', 8000)); s.close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - app_net
     restart: unless-stopped
 
   mongo:
@@ -43,7 +56,21 @@ services:
       - "27017:27017"
     volumes:
       - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval \"db.adminCommand('ping').ok\" | grep 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - data_net
     restart: unless-stopped
 
 volumes:
   mongo_data:
+
+networks:
+  app_net:
+    driver: bridge
+  data_net:
+    driver: bridge
