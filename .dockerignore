@@ -8,3 +8,13 @@ __pycache__
 .env.*
 uploads
 *.log
+
+dockerFiles
+README.md
+docker.md
+runtime.txt
+render.yaml
+package-lock.json
+*.md
+test
+tests

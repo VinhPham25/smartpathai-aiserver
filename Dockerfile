@@ -4,7 +4,7 @@ WORKDIR /build
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1
 
-COPY requirements-render.txt ./requirements.txt
+COPY requirements.txt ./requirements.txt
 
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip \
@@ -18,7 +18,8 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1
 
 COPY --from=builder /opt/venv /opt/venv
-COPY . .
+COPY *.py ./
+COPY app ./app
 
 EXPOSE 8000
 

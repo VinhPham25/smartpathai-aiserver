@@ -83,7 +83,7 @@ docker compose -f docker-compose.yml up --build
 ```
 
 4. Run live dev mode (code changes reflected without rebuilding):
-This mode uses bind mounts for live code changes. It allows changes to be shown in real time without reloading the docker container.
+This mode uses bind mounts for live code changes. It allows changes to be shown in real time without rebuilding the Docker containers.
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 ```

@@ -30,9 +30,9 @@ services:
       dockerfile: Dockerfile
     environment:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      NEO4J_URI: ${NEO4J_URI}
-      NEO4J_USERNAME: ${NEO4J_USERNAME}
-      NEO4J_PASSWORD: ${NEO4J_PASSWORD}
+      NEO4J_URI: ${NEO4J_URI:?NEO4J_URI must be set}
+      NEO4J_USERNAME: ${NEO4J_USERNAME:?NEO4J_USERNAME must be set}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?NEO4J_PASSWORD must be set}
     ports:
       - "8000:8000"
     restart: unless-stopped
