@@ -4,4 +4,4 @@ __pycache__
 .vscode
 .venv
 benchmarks/samples/*
-benchmarks/logs.txt
+benchmarks/*.log
