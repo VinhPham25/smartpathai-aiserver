@@ -44,7 +44,7 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 _cancel_flags: set = set()
 
 @app.post("/process-pdf")
-async def process_pdf(
+def process_pdf(
     file: UploadFile,
     graph_id: str = Query(None, description="Optional graph ID to update. If not provided, a new graph will be created."),
     subject: Optional[str] = Query(None, description="Optional subject type: 'math', 'science', 'english', 'history'. If not provided, will be classified from text.")
