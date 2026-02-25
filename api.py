@@ -40,6 +40,9 @@ app.add_middleware(
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
+# Track graph IDs whose processing should be cancelled
+_cancel_flags: set = set()
+
 @app.post("/process-pdf")
 async def process_pdf(
     file: UploadFile,
@@ -157,11 +160,28 @@ async def process_pdf(
         processed_chunks = 0
         failed_chunks = []
 
+        cancelled = False
         for i in range(0, total_chunks, batch_size):
+            # Check cancellation flag before each batch
+            if graph_id in _cancel_flags or "__all__" in _cancel_flags:
+                logger.info(f"Processing cancelled for graph {graph_id}")
+                _cancel_flags.discard(graph_id)
+                _cancel_flags.discard("__all__")
+                cancelled = True
+                break
+
             batch = refined_chunks[i:i + batch_size]
             logger.info(f"Processing batch {i//batch_size + 1} of {(total_chunks + batch_size - 1)//batch_size}")
 
             for chunk_idx, chunk in enumerate(batch, start=i):
+                # Check cancellation flag before each chunk
+                if graph_id in _cancel_flags or "__all__" in _cancel_flags:
+                    logger.info(f"Processing cancelled for graph {graph_id} at chunk {chunk_idx}")
+                    _cancel_flags.discard(graph_id)
+                    _cancel_flags.discard("__all__")
+                    cancelled = True
+                    break
+
                 try:
                     # Generate and execute Cypher query with graph_id and subject
                     cypher_query = chat_generate_cypher(chunk, global_schema, graph_id, subject=subject)
@@ -176,6 +196,26 @@ async def process_pdf(
                     logger.error(f"Chunk content: {chunk[:200]}...")
                     failed_chunks.append({"chunk_idx": chunk_idx, "error": str(e)})
                     continue
+
+            if cancelled:
+                break
+
+        if cancelled:
+            # Clean up and return early
+            neo4j_handler.close()
+            if file_path and os.path.exists(file_path):
+                os.remove(file_path)
+            logger.info(f"Processing cancelled — {processed_chunks} chunks were processed before cancellation")
+            return JSONResponse(
+                status_code=499,
+                content={
+                    "status": "cancelled",
+                    "message": f"Processing was cancelled. {processed_chunks}/{total_chunks} chunks were processed.",
+                    "graph_id": graph_id,
+                    "processed_chunks": processed_chunks,
+                    "total_chunks": total_chunks
+                }
+            )
 
         # Clean up
         neo4j_handler.close()
@@ -226,6 +266,23 @@ async def process_pdf(
                 "type": type(e).__name__
             }
         )
+
+
+@app.post("/cancel-processing")
+async def cancel_processing():
+    """Cancel any in-progress PDF processing.
+    
+    The frontend calls this when the user cancels an upload.
+    It sets a flag that the /process-pdf loop checks between chunks.
+    """
+    # Flag all currently tracked graph IDs (simple approach: we don't
+    # know which graph_id the frontend wants to cancel, so we signal all).
+    # In practice the set is usually empty or has one entry.
+    logger.info("Cancel-processing endpoint called")
+    # We store a sentinel value so the next flag-check picks it up even
+    # when we don't know the graph_id from the caller.
+    _cancel_flags.add("__all__")
+    return JSONResponse({"status": "ok", "message": "Cancellation signal sent"})
 
 
 @app.post("/generate-conversation-response")
