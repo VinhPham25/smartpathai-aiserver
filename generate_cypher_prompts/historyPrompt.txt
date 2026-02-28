@@ -78,7 +78,7 @@ CENTER-BASED GRAPH (required):
 - The graph has exactly ONE main Topic that is the main idea of the whole document (e.g. the chapter title or primary subject). This is the CENTER node.
 - For this run: {center_instruction}
 - All other nodes branch FROM the center: prerequisites (HAS_PREREQUISITE from center), subtopics, definitions, and examples link to the center or to nodes already linked to the center. No separate clusters.
-- Set size by distance from center: center Topic size: 1.0; direct neighbors size: 0.7; one step farther size: 0.5; farther nodes size: 0.3 minimum. Give every node a size property.
+- Give every node a size property (use 0.5 as placeholder); sizes are recomputed in post-processing.
 - Every node must connect (directly or through other nodes) to the center. No orphan nodes.
 
 IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.

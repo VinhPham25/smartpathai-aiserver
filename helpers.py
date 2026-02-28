@@ -138,6 +138,32 @@ def ensure_center_based_structure(graph_id: str, neo4j_handler) -> None:
                 MERGE (center)-[r:RELATED_TO]->(n) SET r.graphId = $gid
             """, {"cid": center_id, "gid": graph_id, "ids": list(ids)})
 
+            # Set size by distance from center and relationship count (closer + more edges = larger)
+            # degFactor: node with max relationships gets 1.0, others scaled relative to that
+            session.run("""
+                CALL {
+                    MATCH (m) WHERE m.graphId = $gid
+                    RETURN max(size([(m)-[]-() | 1])) AS maxDeg
+                }
+                MATCH (center) WHERE elementId(center) = $cid
+                MATCH (n) WHERE n.graphId = $gid
+                OPTIONAL MATCH path = shortestPath((center)-[*..15]-(n))
+                WITH n, center, maxDeg,
+                    CASE WHEN n = center THEN 0
+                         WHEN path IS NULL THEN 15
+                         ELSE length(path) END AS dist,
+                    size([(n)-[]-() | 1]) AS deg
+                WITH n, dist, deg, maxDeg,
+                    1.0 / (1.0 + dist) AS distFactor,
+                    CASE WHEN maxDeg = 0 THEN 1.0 ELSE deg / toFloat(maxDeg) END AS degFactor
+                WITH n,
+                    CASE WHEN n = center THEN 1.0
+                         ELSE CASE WHEN distFactor * degFactor > 0.9 THEN 0.9
+                                   WHEN distFactor * degFactor < 0.2 THEN 0.2
+                                   ELSE distFactor * degFactor END END AS sz
+                SET n.size = sz
+            """, {"cid": center_id, "gid": graph_id})
+
 def classify_document_subject(text: str) -> str:
     """
     Classify the subject type of a document based on its content.
