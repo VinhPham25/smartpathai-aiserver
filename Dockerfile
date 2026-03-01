@@ -23,7 +23,7 @@ RUN apt-get update \
 
 COPY --from=builder /opt/venv /opt/venv
 COPY *.py ./
-COPY app ./app
+COPY . .
 
 EXPOSE 8000
 

@@ -1,34 +1,4 @@
 services:
-  app:
-    build:
-      context: ./Smart-Path-AI
-      dockerfile: Dockerfile
-    depends_on:
-      ai-server:
-        condition: service_healthy
-      mongo:
-        condition: service_healthy
-    environment:
-      PORT: 4000
-      CLIENT_PORT: 5173
-      CLIENT_URL: ${CLIENT_URL:-http://localhost:5173}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
-      SERVER_PUBLIC_URL: ${SERVER_PUBLIC_URL:-http://localhost:4000}
-      GOOGLE_CALLBACK_URL: ${GOOGLE_CALLBACK_URL:-http://localhost:4000/auth/google/callback}
-      MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017/smartpathai}
-      SESSION_SECRET: ${SESSION_SECRET}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
-      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
-      PYTHON_SERVICE_URL: http://ai-server:8000
-    ports:
-      - "4000:4000"
-      - "5173:5173"
-    networks:
-      - app_net
-      - data_net
-    restart: unless-stopped
-
   ai-server:
     build:
       context: ./smartpathai-aiserver
