@@ -28,11 +28,8 @@ logger = logging.getLogger(__name__)
 app = FastAPI()
 
 # Configure CORS
-cors_allow_origins = [
-    "http://localhost:5173",
-    "http://localhost:4000",
-    "https://smart-path-ai-roan.vercel.app",
-]
+_cors_env = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://localhost:4000")
+cors_allow_origins = [o.strip() for o in _cors_env.split(",") if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,
