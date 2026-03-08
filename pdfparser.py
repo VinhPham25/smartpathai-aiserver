@@ -1,3 +1,5 @@
+from google.cloud import documentai
+from google.api_core.client_options import ClientOptions
 from langchain_core.runnables import  RunnablePassthrough
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
@@ -76,6 +78,106 @@ class PDFParser:
         # This threshold can be adjusted based on your specific needs
         return std_dev > 75  # Arbitrary threshold, adjust based on testing
 
+    # ------------------------------------------------------------------
+    # Document AI helpers (handwritten OCR path)
+    # ------------------------------------------------------------------
+
+    def _text_from_layout(self, document, layout) -> str:
+        """
+        Reconstruct text from a Document AI Layout object using its text anchors.
+
+        Args:
+            document: The full Document AI Document object (carries `document.text`).
+            layout:   A Layout proto (paragraph, block, etc.) with `text_anchor`.
+
+        Returns:
+            str: Reconstructed text for this layout element.
+        """
+        text = ""
+        for segment in layout.text_anchor.text_segments:
+            start = int(segment.start_index) if segment.start_index else 0
+            end = int(segment.end_index)
+            text += document.text[start:end]
+        return text
+
+    def _extract_with_document_ai(self) -> Dict[str, Union[List[str], List[pd.DataFrame]]]:
+        """
+        Send the entire PDF to Google Document AI and reconstruct page-level text.
+
+        Reads GCP_PROJECT_ID, GCP_LOCATION, and DOCAI_PROCESSOR_ID from env.
+
+        Returns:
+            Dict with keys:
+                "text"   – list of per-page text strings
+                "tables" – empty list (handwritten OCR path does not extract tables)
+        """
+        project_id  = os.environ.get("GCP_PROJECT_ID")
+        location    = os.environ.get("GCP_LOCATION")
+        processor_id = os.environ.get("DOCAI_PROCESSOR_ID")
+
+        missing = [v for v, val in [
+            ("GCP_PROJECT_ID", project_id),
+            ("GCP_LOCATION", location),
+            ("DOCAI_PROCESSOR_ID", processor_id),
+        ] if not val]
+
+        if missing:
+            msg = f"Document AI extraction requires env vars: {', '.join(missing)}"
+            logger.error(msg)
+            raise ValueError(msg)
+
+        logger.info("Starting Document AI extraction for handwritten PDF: %s", self.pdf_path)
+
+        opts = ClientOptions(api_endpoint=f"{location}-documentai.googleapis.com")
+        client = documentai.DocumentProcessorServiceClient(client_options=opts)
+
+        name = client.processor_path(project_id, location, processor_id)
+
+        with open(self.pdf_path, "rb") as f:
+            file_bytes = f.read()
+
+        raw_document = documentai.RawDocument(
+            content=file_bytes,
+            mime_type="application/pdf",
+        )
+        request = documentai.ProcessRequest(name=name, raw_document=raw_document)
+
+        result = client.process_document(request=request)
+        document = result.document
+
+        all_text: List[str] = []
+        for page in document.pages:
+            page_text = ""
+
+            # Prefer paragraph-level text; fall back to block-level text.
+            if page.paragraphs:
+                page_text = " ".join(
+                    self._text_from_layout(document, p.layout).strip()
+                    for p in page.paragraphs
+                    if p.layout
+                )
+            elif page.blocks:
+                page_text = " ".join(
+                    self._text_from_layout(document, b.layout).strip()
+                    for b in page.blocks
+                    if b.layout
+                )
+
+            page_text = page_text.strip()
+            if page_text:
+                all_text.append(page_text)
+
+        logger.info(
+            "Document AI extraction succeeded: %d page(s) extracted from %s",
+            len(all_text),
+            self.pdf_path,
+        )
+        return {"text": all_text, "tables": []}
+
+    # ------------------------------------------------------------------
+    # Public extraction API
+    # ------------------------------------------------------------------
+
     def extract_content(self) -> Dict[str, Union[List[str], List[pd.DataFrame]]]:
         """
         Extract content from the PDF while ignoring headers and footers
@@ -92,7 +194,11 @@ class PDFParser:
                 for page in pdf.pages:
                     # Check for handwritten content
                     if self.is_handwritten(page):
-                        raise ValueError("Handwritten content detected. OCR processing required.")
+                        logger.info(
+                            "Handwritten content detected on page %d – switching to Document AI OCR.",
+                            page.page_number,
+                        )
+                        return self._extract_with_document_ai()
 
                     # Get page dimensions
                     height = page.height
