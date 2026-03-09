@@ -2,7 +2,7 @@
 
 This guide covers:
 - running the AI server by itself
-- running it as part of the full stack
+- running AI server + MongoDB with Docker Compose
 
 ## File Structure Example
 
@@ -11,12 +11,6 @@ bdbi/
 |- docker-compose.yml
 |- docker-compose.dev.yml
 |- .env
-|- Smart-Path-AI/
-|  |- Dockerfile
-|  |- dockerFiles/
-|  |  |- docker-compose.yml
-|  |  |- docker-compose.dev.yml
-|  |  |- .env.example
 |- smartpathai-aiserver/
    |- Dockerfile
    |- dockerFiles/
@@ -55,7 +49,7 @@ docker run --rm -p 8000:8000 --env-file .env smartpathai-aiserver
 
 AI server URL: `http://localhost:8000`
 
-## Option B: Run Full Stack (Recommended For App Integration)
+## Option B: Run AI Server + MongoDB With Compose
 
 1. Copy compose files and env template to project root:
 
@@ -71,10 +65,7 @@ cp smartpathai-aiserver/dockerFiles/.env.example ./.env
 - `NEO4J_URI`
 - `NEO4J_USERNAME`
 - `NEO4J_PASSWORD`
-- `GOOGLE_CLIENT_ID`
-- `GOOGLE_CLIENT_SECRET`
 - `OPENAI_API_KEY`
-- `SESSION_SECRET`
 
 3. Run build mode:
 
@@ -82,8 +73,8 @@ cp smartpathai-aiserver/dockerFiles/.env.example ./.env
 docker compose -f docker-compose.yml up --build
 ```
 
-4. Run live dev mode (code changes reflected without rebuilding):
-This mode uses bind mounts for live code changes. It allows changes to be shown in real time without rebuilding the Docker containers.
+4. Run live dev mode (AI server code changes reflected without rebuilding):
+This mode uses a bind mount for `smartpathai-aiserver` so Python API changes are picked up with auto-reload.
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 ```
