@@ -40,7 +40,7 @@ This is critical for separating different graphs in the database.
 
 IMPORTANT: For each Topic node, you MUST include 'topicID: apoc.create.uuid()' as a property (for the center, use ON CREATE SET so MERGE matches only on name+graphId).
 Example (center Topic - MERGE on name+graphId only so same node is reused): MERGE (t:Topic {{name: "Machine Learning", graphId: "{graph_id}"}}) ON CREATE SET t.topicID = apoc.create.uuid(), t.confidence = 0.5, t.isCenter = true, t.size = 1.0 ON MATCH SET t.isCenter = true, t.size = 1.0
-Example (other Topic): CREATE (t:Topic {{name: "Neural Networks", graphId: "{graph_id}", topicID: apoc.create.uuid(), confidence: 0.5, isCenter: false, size: 0.7}})
+Example (other Topic - MERGE on name+graphId): MERGE (t:Topic {{name: "Neural Networks", graphId: "{graph_id}"}}) ON CREATE SET t.topicID = apoc.create.uuid(), t.confidence = 0.5, t.isCenter = false, t.size = 0.7 ON MATCH SET t.isCenter = false, t.size = 0.7
 
 Output: Output only the raw Cypher query and make sure to have the metadata in each node based on the given text as flat text properties. 
 
@@ -49,6 +49,10 @@ Rules:
 - Ensure all nodes and relationships include the 'graphId' property with the provided graph_id.
 - All nodes should connect to another node via at least one relationship. Do not create isolated nodes
 - Only create Subtopic nodes for concepts that are explicitly subtopics of main topics.
+- Global deduplication (entire Neo4j, within this graphId): for any node type that uses a `name` property (Topic/Subtopic), ALWAYS use `MERGE (n {{name: <name>, graphId: "{graph_id}"}})` so the node is reused if it already exists.
+- Do NOT use `CREATE` for Topic/Subtopic nodes; use `MERGE` for those name-based nodes. `MERGE` already does: if it exists reuse it; otherwise create it.
+- IMPORTANT: Do NOT reuse the center Topic's `name` for unrelated concepts. Only use the center name when referring to that same main concept.
+- Definition/Example/Source/Application nodes are TEXT-only: create them with `CREATE` (not `MERGE`) using their required `text` property plus `graphId`, and attach them to their parent via relationships. Do NOT give these nodes a `name` property.
 - Do not create duplicate nodes; if a concept already exists as a Topic, do not create it again as a Subtopic.
 - One Topic per graph is the center: set isCenter: true and size: 1.0 only on that main-idea Topic. 
 - All other Topics have isCenter: false or omit it, and smaller size.
