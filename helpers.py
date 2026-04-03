@@ -1,3 +1,4 @@
+import base64
 import json
 import logging
 import os
@@ -650,6 +651,80 @@ def chat_generate_cypher(
     except Exception as e:
         logger.error(f"Error generating Cypher query: {str(e)}")
         raise  # Re-raise the exception to handle it in the API
+
+
+def chat_generate_cypher_for_image(
+    image: Dict,
+    context_text: str,
+    global_schema: Dict,
+    graph_id: str,
+    subject: Optional[str] = 'default',
+) -> Optional[str]:
+    """
+    Generate a Cypher query from an embedded PDF image using GPT-4o vision.
+
+    Sends the image as a base64 data-URI alongside nearby page text and the
+    current graph schema. Returns a raw Cypher string (may have code fence
+    markers — caller should pass through remove_code_block_markers()).
+
+    Args:
+        image:        Dict from PDFParser.extract_images() — must have keys
+                      'bytes' (bytes), 'ext' (str), 'page' (int).
+        context_text: Page text near the image (used for spatial context).
+        global_schema: Live graph schema dict with 'nodes' and 'relationships' sets.
+        graph_id:     Target graph ID; tagged on every generated node.
+        subject:      Subject type ('math', 'science', etc.) or 'default'.
+    """
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+    openai.api_key = api_key
+
+    b64 = base64.b64encode(image['bytes']).decode('utf-8')
+    ext = image.get('ext', 'png')
+    media_type = f"image/{ext}"
+
+    prompt_dir = os.path.join(os.path.dirname(__file__), 'generate_cypher_prompts')
+    image_prompt_path = os.path.join(prompt_dir, 'imagePrompt.txt')
+    try:
+        with open(image_prompt_path, 'r', encoding='utf-8') as f:
+            system_prompt = f.read().format(graph_id=graph_id)
+    except FileNotFoundError:
+        raise ValueError(f"imagePrompt.txt not found at {image_prompt_path}")
+
+    schema_summary = get_schema_summary(global_schema)
+    user_text = (
+        f"Image from page {image['page']}.\n"
+        f"Nearby text context:\n{context_text[:800]}\n\n"
+        f"Current graph schema:\n{schema_summary}\n\n"
+        "Extract all entities, relationships, and facts visible in this image. "
+        f"Return ONLY Cypher MERGE statements. "
+        f"Tag every node and relationship with graphId: \"{graph_id}\"."
+    )
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": user_text},
+                {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{b64}"}},
+            ],
+        },
+    ]
+
+    try:
+        response = openai.chat.completions.create(
+            model="gpt-4o",
+            messages=messages,
+            max_tokens=2000,
+        )
+        cypher_query = response.choices[0].message.content.strip()
+        update_schema(cypher_query, global_schema)
+        return cypher_query
+    except Exception as e:
+        logger.error(f"Error generating Cypher from image on page {image['page']}: {e}")
+        raise
 
 
 def get_relevant_graph_context(
