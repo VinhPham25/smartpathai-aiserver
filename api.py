@@ -1,30 +1,7 @@
-from fastapi import FastAPI, UploadFile, HTTPException, Query
-from fastapi.responses import JSONResponse, RedirectResponse
-from fastapi.middleware.cors import CORSMiddleware
-from typing import Optional
-import shutil
-import os
-import uuid
-import threading
-from pdfparser import PDFParser
-from Neo4jHandler import Neo4jHandler
-from helpers import (
-    chat_generate_cypher,
-    chat_generate_conversation_response,
-    generate_questions,
-    generate_questions_with_answers,
-    generate_langchain_questions,
-    remove_code_block_markers,
-    showGraph,
-    get_driver,
-    verify_user_answer,
-    update_confidence_score,
-    get_user_progress,
-)
-from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 import os
 import shutil
+import threading
 import uuid
 from typing import Optional
 
@@ -32,6 +9,9 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from pydantic import BaseModel
+
 from helpers import (
     chat_generate_conversation_response,
     chat_generate_cypher,
@@ -45,10 +25,8 @@ from helpers import (
     update_confidence_score,
     verify_user_answer,
 )
-from langchain.text_splitter import RecursiveCharacterTextSplitter
 from Neo4jHandler import Neo4jHandler
 from pdfparser import PDFParser
-from pydantic import BaseModel
 
 # Load environment variables
 load_dotenv(".env")
@@ -86,11 +64,23 @@ _cancel_lock = threading.Lock()
 
 
 def _get_cancel_generation() -> int:
+    """
+    Get the current cancellation generation number in a thread-safe way.
+
+    Returns:
+        int: The current cancellation generation number.
+    """
     with _cancel_lock:
         return _cancel_generation
 
 
 def _increment_cancel_generation() -> int:
+    """
+    Increment the cancellation generation number to signal cancellation to any in-progress /process-pdf requests.
+
+    Returns:
+        int: The new cancellation generation number.
+    """
     global _cancel_generation
     with _cancel_lock:
         _cancel_generation += 1
@@ -100,7 +90,7 @@ def _increment_cancel_generation() -> int:
 @app.post("/process-pdf")
 def process_pdf(
     file: UploadFile,
-    graph_id: str = Query(
+    graph_id: Optional[str] = Query(
         None,
         description="Optional graph ID to update. If not provided, a new graph will be created.",
     ),
@@ -108,11 +98,39 @@ def process_pdf(
         None,
         description="Optional subject type: 'math', 'science', 'english', 'history'. If not provided, will be classified from text.",
     ),
-):
+) -> JSONResponse:
+    """
+    /process-pdf endpoint - handles the entire flow of receiving a PDF, extracting text, generating Cypher queries, and updating/creating a graph in Neo4j.
+
+    Args:
+        file (UploadFile): The PDF file uploaded by the user.
+        graph_id (str, optional): The ID of the graph to update. If not provided, a new graph will be created.
+        subject (str, optional): The subject type: 'math', 'science', 'english', 'history'. If not provided, will be classified from text.
+
+    Raises:
+        ValueError: Missing Neo4j credentials in environment variables
+        ValueError: Error checking existing graph
+        ValueError: Error generating Cypher queries
+
+    Returns:
+        JSONResponse: A JSON response containing the results of the PDF processing as structured below:
+        {
+            "graph_id": str,
+            "subject": str,
+            "questions": List[Dict[str, str]]
+        }
+    """
+
     file_path = None
     request_cancel_generation = _get_cancel_generation()
 
     def cancellation_requested() -> bool:
+        """
+        Check if a cancellation has been requested by comparing the current generation with the request's snapshot.
+
+        Returns:
+            bool: True if cancellation has been requested, False otherwise.
+        """
         return _get_cancel_generation() > request_cancel_generation
 
     try:
@@ -343,12 +361,22 @@ def process_pdf(
 
 
 @app.post("/cancel-processing")
-async def cancel_processing():
-    """Cancel any in-progress PDF processing.
+async def cancel_processing() -> JSONResponse:
+    """
+    /cancel-processing endpoint - allows the frontend to signal cancellation of any in-progress /process-pdf requests.
 
     The frontend calls this when the user cancels an upload.
     It sets a flag that the /process-pdf loop checks between chunks.
+
+    Returns:
+        JSONResponse: A JSON response indicating that the cancellation signal was sent, along with the new generation  number as structured below:
+        {
+            "status": "ok",
+            "message": "Cancellation signal sent",
+            "generation": int
+        }
     """
+
     new_generation = _increment_cancel_generation()
     logger.info(f"Cancel-processing endpoint called (generation={new_generation})")
     return JSONResponse(
@@ -368,7 +396,29 @@ async def generate_conversation_response(
     graph_id: str = Query(
         ..., description="The unique identifier of the graph to use for context."
     ),
-):
+) -> JSONResponse:
+    """
+    /generate-conversation-response endpoint - generates a response to a user's question using the knowledge graph as context.
+    This is the main endpoint for the chat assistant functionality.
+
+    Args:
+        user_input (str): The user's question or prompt for the assistant.
+        graph_id (str): The unique identifier of the graph to use for context.
+
+    Raises:
+        ValueError: Missing Neo4j credentials in environment variables
+        ValueError: Graph with the specified ID not found
+        Exception: Error generating conversation response
+
+    Returns:
+        JSONResponse: A JSON response containing the assistant's response to the user's input, along with the graph ID used for context, as structured below:
+        {
+            "status": "success",
+            "message": str,
+            "graph_id": str
+        }
+    """
+
     try:
         # Validate graph_id exists
         uri = os.getenv("NEO4J_URI")
@@ -412,11 +462,24 @@ async def chat(
     graph_id: str = Query(
         ..., description="The unique identifier of the graph to use for context."
     ),
-):
+) -> JSONResponse:
     """
-    Chat endpoint - alias for /generate-conversation-response
-    This endpoint is provided for frontend compatibility.
+    /chat endpoint - an alias for /generate-conversation-response to provide a simpler URL for the frontend chat interface.
+    This endpoint generates a response to a user's question using the knowledge graph as context.
+
+    Args:
+        user_input (str): The user's question or prompt for the assistant.
+        graph_id (str): The unique identifier of the graph to use for context.
+
+    Returns:
+        JSONResponse: A JSON response containing the assistant's response to the user's input, along with the graph ID used for context, as structured below:
+        {
+            "status": "success",
+            "message": str,
+            "graph_id": str
+        }
     """
+
     try:
         # Validate graph_id exists
         uri = os.getenv("NEO4J_URI")
@@ -455,7 +518,29 @@ async def view_graph(
     graph_id: str = Query(
         ..., description="The unique identifier of the graph to view"
     ),
-):
+) -> JSONResponse:
+    """
+    /view-graph endpoint - retrieves the graph data for a given graph ID to be visualized on the frontend.
+
+    Args:
+        graph_id (str, optional): The unique identifier of the graph to retrieve for visualization.
+
+    Raises:
+        HTTPException: If the graph with the specified ID is not found or if there is an error retrieving the graph data.
+
+    Returns:
+        JSONResponse: A JSON response containing the graph data for visualization, along with the graph ID and subject metadata, as structured below:
+        {
+            "status": "success",
+            "graph": {
+                "nodes": [...],
+                "relationships": [...]
+            },
+            "graph_id": str,
+            "subject": str
+        }
+    """
+
     try:
         graph = showGraph(graph_id)
         # Get subject metadata for the graph
@@ -479,12 +564,26 @@ async def view_graph(
 @app.get("/graph-subject")
 async def get_graph_subject_endpoint(
     graph_id: str = Query(..., description="The unique identifier of the graph"),
-):
+) -> JSONResponse:
     """
+    /graph-subject endpoint - retrieves the subject type (math, science, english, history, or default) for a given graph ID to help the frontend determine node color mappings.
     Get the subject type for a graph.
-    Returns the subject (math, science, english, history, or default) which can be used
-    by the frontend to determine node color mappings.
+
+    Args:
+        graph_id (str): The unique identifier of the graph to retrieve the subject for.
+
+    Raises:
+        HTTPException: If there is an error retrieving the subject for the graph.
+
+    Returns:
+        JSONResponse: A JSON response containing the subject type for the graph, along with the graph ID, as structured below:
+        {
+            "status": "success",
+            "graph_id": str,
+            "subject": str
+        }
     """
+
     try:
         from helpers import get_graph_subject
 
@@ -504,11 +603,28 @@ async def search_graph(
         ..., description="The unique identifier of the graph to search"
     ),
     query: str = Query(..., description="Search query string"),
-):
+) -> JSONResponse:
     """
-    Basic keyword search in the knowledge graph.
-    Searches node names and descriptions for matching terms.
+    /search-graph endpoint - performs a keyword search on the graph's nodes and relationships to find matches for the user's query.
+    This is a simple search that looks for keyword matches in node names and relationship types.
+
+    Args:
+        graph_id (str): The unique identifier of the graph to search.
+        query (str): The search query string.
+
+    Raises:
+        HTTPException: If there is an error performing the search on the graph.
+
+    Returns:
+        JSONResponse: A JSON response containing the search results, including a list of matching node IDs and the count of matches, as structured below:
+        {
+            "status": "success",
+            "query": str,
+            "node_ids": List[str],
+            "count": int
+        }
     """
+
     try:
         from helpers import search_graph_nodes
 
@@ -534,11 +650,29 @@ async def semantic_search_graph(
     ),
     query: str = Query(..., description="Search query string"),
     top_k: int = Query(10, description="Number of top results to return"),
-):
+) -> JSONResponse:
     """
-    Semantic search in the knowledge graph using embeddings.
-    Finds nodes by meaning similarity, not just keyword matching.
+    /semantic-search-graph endpoint - performs a semantic search on the graph's nodes using embeddings to find matches for the user's query based on meaning similarity rather than just keyword matching.
+
+    Args:
+        graph_id (str): The unique identifier of the graph to search.
+        query (str): The search query string.
+        top_k (int): The number of top results to return based on similarity scores.
+
+    Raises:
+        HTTPException: If there is an error performing the semantic search on the graph.
+
+    Returns:
+        JSONResponse: A JSON response containing the semantic search results, including a list of matching node IDs with their similarity scores and the count of matches, as structured below:
+        {
+            "status": "success",
+            "query": str,
+            "node_ids": List[str],
+            "detailed_results": List[Dict[str, Any]],  # Includes node_id and similarity score
+            "count": int
+        }
     """
+
     try:
         from helpers import semantic_search_graph_nodes
 
@@ -571,11 +705,24 @@ async def semantic_search_graph(
 @app.post("/generate-embeddings")
 async def generate_embeddings_endpoint(
     graph_id: str = Query(..., description="The graph ID to generate embeddings for"),
-):
+) -> JSONResponse:
     """
-    Generate and store embeddings for all nodes in a graph.
-    This should be called after PDF processing or periodically.
+    /generate-embeddings endpoint - Generates and stores embeddings for all nodes in a graph. This should be called after PDF processing or periodically to ensure that the semantic search functionality has up-to-date embeddings for the graph's nodes.
+
+    Args:
+        graph_id (str): The unique identifier of the graph to generate embeddings for.
+
+    Raises:
+        HTTPException: If there is an error generating embeddings for the graph.
+
+    Returns:
+        JSONResponse: A JSON response indicating the success of the embedding generation process, along with the graph ID as structured below:
+        {
+            "status": "success",
+            "message": str,
+        }
     """
+
     try:
         from helpers import store_node_embeddings
 
@@ -597,7 +744,24 @@ async def gen_questions(
     graph_id: str = Query(
         ..., description="The unique identifier of the graph to generate questions from"
     ),
-):
+) -> JSONResponse:
+    """/generate-questions endpoint - generates questions based on the content of the graph. This is a simple question generator that can be used for testing or as a fallback if the LangChain-based generator is not used.
+
+    Args:
+        graph_id (str, optional): The unique identifier of the graph to generate questions from.
+
+    Raises:
+        HTTPException: If there is an error generating questions from the graph.
+
+    Returns:
+        JSONResponse: A JSON response containing the generated questions, along with the graph ID, as structured below:
+        {
+            "status": "success",
+            "questions": List[Dict[str, str]],
+            "graph_id": str
+        }
+    """
+
     try:
         # Generate questions (function handles its own connection)
         questions = generate_questions(graph_id)
@@ -627,8 +791,31 @@ def get_questions(
         None,
         description="Alternative parameter name for question_type (same as question_type).",
     ),
-):
-    """Get all questions with answers for a given graph"""
+) -> JSONResponse:
+    """
+        /questions/{graph_id} endpoint - generates questions based on the content of the graph, with support for user progress tailoring, question type filtering, and using either a legacy generator or a LangChain-based generator.
+
+        Args:
+            graph_id (str): The unique identifier of the graph to generate questions from.
+            user_id (str, optional): An optional user ID to tailor the questions to their progress.
+            length (int): The number of questions to generate (default is 5, max is 15).
+            use_langchain (bool): Whether to use the LangChain-backed question generator (default is True).
+            question_type (str, optional): Filter by question type: 'mcq', 'tf
+    ', 'open_ended', or None for random mix.
+            format (str, optional): Alternative parameter name for question_type (same as question_type).
+
+        Raises:
+            HTTPException: If there is an error generating questions from the graph.
+
+        Returns:
+            JSONResponse: A JSON response containing the generated questions, along with the graph ID, as structured below:
+            {
+                "status": "success",
+                "questions": List[Dict[str, str]],
+                "graph_id": str
+            }
+    """
+
     driver = None
     try:
         # First verify the graph exists - use same method as showGraph for consistency
@@ -774,7 +961,27 @@ def get_questions(
 
 
 @app.get("/list-graphs")
-async def list_graphs():
+async def list_graphs() -> JSONResponse:
+    """
+    /list-graphs endpoint - retrieves a list of all existing graphs with their metadata (graph ID, node count, topic count, etc.) to display on the frontend dashboard.
+
+    Returns:
+        JSONResponse: A JSON response containing the list of graphs and their metadata as structured below:
+    {
+        "status": "success",
+        "graphs": [
+            {
+                "graph_id": str,
+                "node_count": int,
+                "topic_count": int,
+                "queried_at": str (timestamp)
+            },
+            ...
+        ],
+        "count": int
+    }
+    """
+
     try:
         driver = get_driver()
 
@@ -818,7 +1025,26 @@ async def delete_graph(
     graph_id: str = Query(
         ..., description="The unique identifier of the graph to delete"
     ),
-):
+) -> JSONResponse:
+    """
+    /delete-graph endpoint - deletes all nodes and relationships associated with a given graph ID. This allows users to remove old or unwanted graphs from the system.
+
+    Args:
+        graph_id (str): The unique identifier of the graph to delete.
+
+    Raises:
+        HTTPException: If there is an error deleting the graph.
+
+    Returns:
+        JSONResponse: A JSON response indicating the success of the deletion process, along with the graph ID and the count of deleted nodes, as structured below:
+        {
+            "status": "success",
+            "message": str,
+            "deleted_nodes": int
+        }
+
+    """
+
     try:
         driver = get_driver()
 
@@ -853,6 +1079,13 @@ async def delete_graph(
 
 
 class VerifyAnswerRequest(BaseModel):
+    """
+    Request model for the /verify-answer endpoint, which verifies a user's answer to a question and updates their confidence score for the related concept.
+
+    Args:
+        BaseModel: The base model from Pydantic used for request validation and parsing.
+    """
+
     userId: str
     conceptId: str
     isRetry: bool
@@ -862,7 +1095,26 @@ class VerifyAnswerRequest(BaseModel):
 
 
 @app.post("/verify-answer")
-async def verify_answer(request: VerifyAnswerRequest):
+async def verify_answer(request: VerifyAnswerRequest) -> JSONResponse:
+    """
+    /verify-answer endpoint - verifies a user's answer to a question and updates their confidence score for the related concept. This is used in the quiz functionality to provide feedback and track user progress.
+
+    Args:
+        request (VerifyAnswerRequest): The request body containing the user ID, concept ID, whether it's a retry, the question, the user's answer, and the correct answer.
+
+    Raises:
+        HTTPException: If there is an error verifying the answer or updating the confidence score.
+
+    Returns:
+        JSONResponse: A JSON response indicating whether the user's answer is correct, along with feedback and a follow-up question if applicable, as structured below:
+        {
+            "status": "success",
+            "isCorrect": bool,
+            "feedback": str,
+            "followUpQuestion": Optional[str]
+        }
+    """
+
     try:
         # This will be implemented in the next steps
         is_correct, feedback, follow_up_question = await verify_user_answer(
@@ -888,5 +1140,11 @@ async def verify_answer(request: VerifyAnswerRequest):
 
 
 @app.get("/")
-async def root():
+async def root() -> RedirectResponse:
+    """
+    Root endpoint - redirects to the API documentation page for easy access.
+
+    Returns:
+        RedirectResponse: A RedirectResponse that redirects the user to the /docs page where the API documentation is available.
+    """
     return RedirectResponse(url="/docs")
