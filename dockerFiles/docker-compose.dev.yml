@@ -1,21 +1,4 @@
 services:
-  app:
-    volumes:
-      # Note: Docker Compose applies later volume entries with higher precedence for overlapping paths.
-      # The anonymous node_modules volumes below intentionally override these subdirectories inside /app.
-      - ./Smart-Path-AI:/app
-      - /app/node_modules
-      - /app/server/node_modules
-    environment:
-      CHOKIDAR_USEPOLLING: "true"
-      WATCHPACK_POLLING: "true"
-    command: >
-      bash -c "
-      npx concurrently
-      \"cd /app/server && npx ts-node-dev --respawn --transpile-only --project tsconfig.json index.ts\"
-      \"cd /app && npm run dev:client -- --host 0.0.0.0 --port ${CLIENT_PORT} --strictPort\"
-      "
-
   ai-server:
     volumes:
       - ./smartpathai-aiserver:/app
