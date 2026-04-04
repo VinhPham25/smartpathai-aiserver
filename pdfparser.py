@@ -10,10 +10,8 @@ import pdfplumber
 from dotenv import load_dotenv
 from google.api_core.client_options import ClientOptions
 from google.cloud import documentai
-from PIL import Image
 
 load_dotenv(".env")
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
@@ -51,7 +49,10 @@ class PDFParser:
         Returns:
             bool: True if handwritten content is detected
         """
+
         # Convert page to image
+        from PIL import Image
+
         img = page.to_image()
         img_bytes = io.BytesIO()
         img.save(img_bytes, format="PNG")
@@ -199,7 +200,7 @@ class PDFParser:
         Returns:
             Tuple (page_index, extracted_text or None, list of tables, is_handwritten):
         """
-        
+
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
             page = pdf.pages[page_index]
 
@@ -240,7 +241,7 @@ class PDFParser:
                 "tables": List of pandas DataFrames containing extracted tables
             }
         """
-        
+
         if self._cache is not None:
             return self._cache
 
@@ -308,7 +309,7 @@ class PDFParser:
         Returns:
             str: Formatted text content
         """
-        
+
         content = self.extract_content()
         return "\n\n".join(content["text"])
 
@@ -319,7 +320,7 @@ class PDFParser:
         Returns:
             List[pd.DataFrame]: List of pandas DataFrames containing table data
         """
-        
+
         content = self.extract_content()
         return content["tables"]
 
@@ -330,7 +331,7 @@ class PDFParser:
         Args:
             output_path (str): Path to save the Excel file
         """
-        
+
         tables = self.get_tables()
         if not tables:
             logger.warning("No tables found in the PDF")

@@ -15,9 +15,20 @@ from langchain_openai import ChatOpenAI
 from neo4j import GraphDatabase
 from openai import AsyncOpenAI
 
+# Load environment variables
 load_dotenv(".env")
-logging.basicConfig(level=logging.INFO)
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    force=True,
+    format="%(levelname)-10s[%(asctime)s] (%(name)s.py): %(message)s",
+)
 logger = logging.getLogger(__name__)
+logger.propagate = True
+
+# Initialize OpenAI client
+openai.base_url = os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1")
 async_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
 
@@ -754,14 +765,6 @@ async def verify_user_answer(
             - follow_up_question (Optional[str]): A follow-up question if the user's answer is below the correctness threshold, otherwise None.
     """
 
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        raise ValueError("OpenAI API key not found in environment variables")
-
-    from openai import AsyncOpenAI
-
-    client = AsyncOpenAI(api_key=api_key)
-
     prompt = f"""
     You are an AI grader. Your task is to evaluate a user's answer to a question based on a provided correct answer.
     Provide a score from 0 to 100, where 100 is perfectly correct.
@@ -781,7 +784,7 @@ async def verify_user_answer(
     """
 
     try:
-        completion = await client.chat.completions.create(
+        completion = await async_client.chat.completions.create(
             model="gpt-4o",
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},

@@ -7,7 +7,6 @@ import uuid
 from typing import Optional
 from typing_extensions import deprecated
 
-from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -31,14 +30,10 @@ from helpers import (
 from Neo4jHandler import Neo4jHandler
 from pdfparser import PDFParser
 
-# Load environment variables
-load_dotenv(".env")
-
-
-# Configure logging
-logging.basicConfig(level=logging.INFO)
+# Load logger
 logger = logging.getLogger(__name__)
 
+# Initialize FastAPI app
 app = FastAPI()
 
 # Configure CORS
@@ -56,14 +51,18 @@ app.add_middleware(
     allow_headers=["*"],  # Allows all headers
 )
 
-# Ensure uploads directory exists
-UPLOAD_DIR = "uploads"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-
 # Monotonic cancellation generation. Each cancel request increments this.
 # Each /process-pdf request snapshots the value at start and cancels only if it changes.
 _cancel_generation = 0
 _cancel_lock = threading.Lock()
+
+
+@app.get("/test")
+async def test():
+    logger.info("Test endpoint called")
+    logger.error("This is a test error log")
+    PDFParser.test_pdf_parsing()  # Test the PDF parsing functionality
+    return {"message": "Test endpoint is working!"}
 
 
 @deprecated(
@@ -130,7 +129,6 @@ async def process_pdf(
         }
     """
 
-    file_path = None
     loop = asyncio.get_event_loop()
     request_cancel_generation = _get_cancel_generation()
 
@@ -222,16 +220,19 @@ async def process_pdf(
                 subject = None
                 logger.warning(f"Invalid subject '{subject}', will classify from text")
 
-        # Save uploaded file
-        await file.seek(0)  # Ensure we're at the start of the file
-        file_path = os.path.join(UPLOAD_DIR, file.filename)
-        logger.info(f"Saving file to: {file_path}")
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-        logger.info("File saved successfully")
-
         # Process PDF to extract text for Cypher query generation
         try:
+            # Temporarily save uploaded file for processing/extraction
+            UPLOAD_DIR = "uploads"
+            os.makedirs(UPLOAD_DIR, exist_ok=True)  # Ensure uploads directory exists
+            file_path = os.path.join(UPLOAD_DIR, file.filename)
+
+            logger.info(f"Saving file to: {file_path}")
+            await file.seek(0)  # Ensure we're at the start of the file
+            with open(file_path, "wb") as buffer:
+                shutil.copyfileobj(file.file, buffer)
+            logger.info("File saved successfully")
+
             parser = PDFParser(file_path)
             # Parallelize page extraction to speed up processing of large PDFs. The PDFParser handles this internally with a ThreadPoolExecutor, so we just call the main method here.
             # Use the event loop's run_in_executor to run the blocking PDF parsing in a separate thread, preventing it from blocking the async event loop.
@@ -240,6 +241,14 @@ async def process_pdf(
         except Exception as e:
             logger.error(f"Error parsing PDF: {str(e)}")
             raise ValueError(f"Error parsing PDF: {str(e)}")
+        finally:
+            # Remove uploaded file after processing
+            try:
+                if file_path and os.path.exists(file_path):
+                    os.remove(file_path)
+                    logger.info("Uploaded file removed successfully")
+            except Exception as cleanup_error:
+                logger.warning(f"Error during file cleanup: {str(cleanup_error)}")
 
         # If subject not provided, classify from text
         if not subject:
@@ -294,10 +303,8 @@ async def process_pdf(
         neo4j_handler.bulk_upsert_graph(all_nodes, all_rels, graph_id)
         processed_chunks = len(chunks) - len(failed_chunks)
 
-        # Clean up
+        # Clean up Neo4J
         neo4j_handler.close()
-        if file_path and os.path.exists(file_path):
-            os.remove(file_path)  # Remove uploaded file after processing
         logger.info("Cleanup completed")
 
         # Generate embeddings for the processed graph
