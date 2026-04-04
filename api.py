@@ -5,9 +5,8 @@ import shutil
 import threading
 import uuid
 from typing import Optional
-from warnings import deprecated
+from typing_extensions import deprecated
 
-from aiohttp.pytest_plugin import loop
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -68,7 +67,7 @@ _cancel_lock = threading.Lock()
 
 
 @deprecated(
-    reason="Cancellation functionality currently incompatible with batch processing. Will re-enable once we have a more robust solution in place."
+    "Cancellation functionality currently incompatible with batch processing. Will re-enable once we have a more robust solution in place."
 )
 def _get_cancel_generation() -> int:
     """
@@ -82,7 +81,7 @@ def _get_cancel_generation() -> int:
 
 
 @deprecated(
-    reason="Cancellation functionality currently incompatible with batch processing. Will re-enable once we have a more robust solution in place."
+    "Cancellation functionality currently incompatible with batch processing. Will re-enable once we have a more robust solution in place."
 )
 def _increment_cancel_generation() -> int:
     """
@@ -132,11 +131,12 @@ async def process_pdf(
     """
 
     file_path = None
+    loop = asyncio.get_event_loop()
     request_cancel_generation = _get_cancel_generation()
 
     # TODO: Add periodic checks for cancellation_requested() throughout the processing flow (like between chunk processing) to allow for more responsive cancellation of long-running requests.
     @deprecated(
-        reason="Cancellation functionality currently incompatible with batch processing. Will re-enable once we have a more robust solution in place."
+        "Cancellation functionality currently incompatible with batch processing. Will re-enable once we have a more robust solution in place."
     )
     def cancellation_requested() -> bool:
         """

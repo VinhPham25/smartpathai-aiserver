@@ -10,7 +10,7 @@ keys/
 
 # PDF files used for testing and log files generated during testing 
 benchmarks/samples/
-benchmarks/*.log
+*.log
 uploads/
 
 # "just" tooling

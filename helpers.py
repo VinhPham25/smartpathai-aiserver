@@ -4,7 +4,7 @@ import os
 import random
 from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
-from warnings import deprecated
+from typing_extensions import deprecated
 
 import neo4j
 import numpy as np
@@ -15,6 +15,7 @@ from langchain_openai import ChatOpenAI
 from neo4j import GraphDatabase
 from openai import AsyncOpenAI
 
+load_dotenv(".env")
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 async_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
@@ -333,7 +334,7 @@ async def chat_generate_json(chunks: List[str], graph_id: str, subject: str):
 
 
 @deprecated(
-    reason="This function is being replaced by chat_generate_json which provides structured JSON output instead of raw Cypher."
+    "This function is being replaced by chat_generate_json which provides structured JSON output instead of raw Cypher."
 )
 def chat_generate_cypher(
     text: str, global_schema: dict, graph_id: str, subject: Optional[str] = None
@@ -1351,9 +1352,7 @@ def get_single_node_context(
 
 
 # Keep the old function name for backward compatibility
-@deprecated(
-    reason="Use get_single_node_context instead for more flexible node fetching"
-)
+@deprecated("Use get_single_node_context instead for more flexible node fetching")
 def get_single_topic_context(
     session: neo4j.Session,
     graph_id: str,
