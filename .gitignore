@@ -1,9 +1,17 @@
-.env
-__pycache__
 
+# Settings, environments, and secrets
 .vscode
+__pycache__
 .venv
-benchmarks/samples/*
-benchmarks/*.log
-keys/
 venv/
+.env
+.key
+keys/
+
+# PDF files used for testing and log files generated during testing 
+benchmarks/samples/
+benchmarks/*.log
+uploads/
+
+# "just" tooling
+justfile

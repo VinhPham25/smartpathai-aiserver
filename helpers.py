@@ -4,6 +4,7 @@ import os
 import random
 from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
+from warnings import deprecated
 
 import numpy as np
 import openai
@@ -11,10 +12,11 @@ from dotenv import load_dotenv
 from langchain.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
 from neo4j import GraphDatabase
+from openai import AsyncOpenAI
 
-load_dotenv(".env")
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+async_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
 
 def update_schema(cypher_query, global_schema):
@@ -198,6 +200,71 @@ def load_prompt_file(subject: str) -> str:
         raise
 
 
+# NEW
+async def chat_generate_json(chunks: List[str], graph_id: str, subject: str):
+    combined_text = "\n\n".join(chunks)
+
+    # 1. Map the subject to your specific prompt files
+    prompt_mapping = {
+        "english": "generate_cypher_prompts/englishPrompt.txt",
+        "history": "generate_cypher_prompts/historyPrompt.txt",
+        "math": "generate_cypher_prompts/mathPrompt.txt",
+        "science": "generate_cypher_prompts/sciencePrompt.txt",
+        "default": "generate_cypher_prompts/basePrompt.txt",
+    }
+
+    filename = prompt_mapping.get(
+        subject.lower(), "generate_cypher_prompts/basePrompt.txt"
+    )
+
+    # 2. Load the content of your existing prompt file
+    try:
+        with open(filename, "r") as f:
+            base_prompt_content = f.read()
+    except FileNotFoundError:
+        with open("generate_cypher_prompts/basePrompt.txt", "r") as f:
+            base_prompt_content = f.read()
+
+    # 3. Inject the JSON requirement while keeping your structural rules
+    # We strip the "Output: only raw cypher" part of your text files mentally
+    # by appending a strong override at the end.
+    full_prompt = f"""
+    {base_prompt_content.format(graph_id=graph_id, schema_summary="None", text="")}
+    
+    ---
+    STRICT JSON OUTPUT INSTRUCTIONS:
+    1. Ignore the instruction to "Output only raw Cypher". Output ONLY a JSON object.
+    2. EVERY node must have a 'name' property. 
+       - For Definitions: Use the term being defined as the 'name'.
+       - For Examples: Use a short 3-5 word summary as the 'name'.
+    3. Ensure 'label' matches the types defined in the rules above (e.g., Topic, Event, Formula).
+    4. Include 'properties' as a flat dictionary.
+    
+    JSON Structure:
+    {{
+      "nodes": [
+        {{ "label": "Topic", "name": "...", "properties": {{ "confidence": 0.5, "description": "..." }} }}
+      ],
+      "relationships": [
+        {{ "source": "Name A", "target": "Name B", "type": "CONNECTED_TO" }}
+      ]
+    }}
+
+    Text:
+    {combined_text}
+    """
+
+    response = await async_client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": full_prompt}],
+        response_format={"type": "json_object"},
+    )
+    return json.loads(response.choices[0].message.content)
+
+
+@deprecated(
+    reason="This function is being replaced by chat_generate_json which provides structured JSON output instead of raw Cypher."
+)
 def chat_generate_cypher(text, global_schema, graph_id, subject: Optional[str] = None):
     """
     Generate a Cypher query from text using subject-specific prompts.

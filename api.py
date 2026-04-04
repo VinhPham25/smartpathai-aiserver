@@ -1,10 +1,13 @@
+import asyncio
 import logging
 import os
 import shutil
 import threading
 import uuid
 from typing import Optional
+from warnings import deprecated
 
+from aiohttp.pytest_plugin import loop
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,16 +17,17 @@ from pydantic import BaseModel
 
 from helpers import (
     chat_generate_conversation_response,
-    chat_generate_cypher,
+    chat_generate_json,
     generate_langchain_questions,
     generate_questions,
     generate_questions_with_answers,
     get_driver,
     get_user_progress,
-    remove_code_block_markers,
     showGraph,
     update_confidence_score,
     verify_user_answer,
+    classify_document_subject,
+    store_graph_metadata,
 )
 from Neo4jHandler import Neo4jHandler
 from pdfparser import PDFParser
@@ -63,6 +67,9 @@ _cancel_generation = 0
 _cancel_lock = threading.Lock()
 
 
+@deprecated(
+    reason="Cancellation functionality currently incompatible with batch processing. Will re-enable once we have a more robust solution in place."
+)
 def _get_cancel_generation() -> int:
     """
     Get the current cancellation generation number in a thread-safe way.
@@ -74,6 +81,9 @@ def _get_cancel_generation() -> int:
         return _cancel_generation
 
 
+@deprecated(
+    reason="Cancellation functionality currently incompatible with batch processing. Will re-enable once we have a more robust solution in place."
+)
 def _increment_cancel_generation() -> int:
     """
     Increment the cancellation generation number to signal cancellation to any in-progress /process-pdf requests.
@@ -88,7 +98,7 @@ def _increment_cancel_generation() -> int:
 
 
 @app.post("/process-pdf")
-def process_pdf(
+async def process_pdf(
     file: UploadFile,
     graph_id: Optional[str] = Query(
         None,
@@ -124,6 +134,10 @@ def process_pdf(
     file_path = None
     request_cancel_generation = _get_cancel_generation()
 
+    # TODO: Add periodic checks for cancellation_requested() throughout the processing flow (like between chunk processing) to allow for more responsive cancellation of long-running requests.
+    @deprecated(
+        reason="Cancellation functionality currently incompatible with batch processing. Will re-enable once we have a more robust solution in place."
+    )
     def cancellation_requested() -> bool:
         """
         Check if a cancellation has been requested by comparing the current generation with the request's snapshot.
@@ -133,6 +147,7 @@ def process_pdf(
         """
         return _get_cancel_generation() > request_cancel_generation
 
+    # Main processing logic wrapped in try-except to handle errors gracefully and ensure cleanup
     try:
         # Initialize Neo4j connection first
         uri = os.getenv("NEO4J_URI")
@@ -153,15 +168,15 @@ def process_pdf(
             logger.info(f"Using existing graph_id: {graph_id}")
             try:
                 with neo4j_handler.driver.session() as session:
-                    result = session.run(
+                    record = session.run(
                         """
                         MATCH (n) 
                         WHERE n.graphId = $graph_id 
                         RETURN count(n) as node_count
                     """,
                         {"graph_id": graph_id},
-                    )
-                    record = result.single()
+                    ).single()
+
                     if not record or record["node_count"] == 0:
                         raise ValueError(f"Graph with ID {graph_id} not found")
                     logger.info(
@@ -169,7 +184,7 @@ def process_pdf(
                     )
 
                     # Get existing schema
-                    schema_result = session.run(
+                    schema_record = session.run(
                         """
                         MATCH (n)
                         WHERE n.graphId = $graph_id
@@ -182,9 +197,8 @@ def process_pdf(
                         RETURN allLabels, relTypes
                     """,
                         {"graph_id": graph_id},
-                    )
+                    ).single()
 
-                    schema_record = schema_result.single()
                     if schema_record:
                         global_schema["nodes"].update(schema_record["allLabels"])
                         global_schema["relationships"].update(schema_record["relTypes"])
@@ -198,28 +212,30 @@ def process_pdf(
             logger.info(f"Generated new graph_id: {graph_id}")
 
         # Handle subject classification and storage (after graph_id is determined)
-        from helpers import classify_document_subject, store_graph_metadata
+        valid_subjects = ["math", "science", "english", "history", "default"]
 
         if subject:
             # Normalize subject to lowercase
             subject = subject.lower()
             # Validate subject
-            valid_subjects = ["math", "science", "english", "history", "default"]
             if subject not in valid_subjects:
-                logger.warning(f"Invalid subject '{subject}', will classify from text")
                 subject = None
+                logger.warning(f"Invalid subject '{subject}', will classify from text")
 
         # Save uploaded file
+        await file.seek(0)  # Ensure we're at the start of the file
         file_path = os.path.join(UPLOAD_DIR, file.filename)
         logger.info(f"Saving file to: {file_path}")
         with open(file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
         logger.info("File saved successfully")
 
-        # Process PDF
+        # Process PDF to extract text for Cypher query generation
         try:
             parser = PDFParser(file_path)
-            text_content = parser.get_formatted_text()
+            # Parallelize page extraction to speed up processing of large PDFs. The PDFParser handles this internally with a ThreadPoolExecutor, so we just call the main method here.
+            # Use the event loop's run_in_executor to run the blocking PDF parsing in a separate thread, preventing it from blocking the async event loop.
+            text_content = await loop.run_in_executor(None, parser.get_formatted_text)
             logger.info("PDF parsed successfully")
         except Exception as e:
             logger.error(f"Error parsing PDF: {str(e)}")
@@ -228,12 +244,16 @@ def process_pdf(
         # If subject not provided, classify from text
         if not subject:
             logger.info("Classifying subject from text content")
-            subject = classify_document_subject(text_content)
+            subject = await loop.run_in_executor(
+                None, classify_document_subject, text_content
+            )
 
         # Store subject metadata if we have a subject
         if subject:
             try:
-                store_graph_metadata(graph_id, subject)
+                await loop.run_in_executor(
+                    None, store_graph_metadata, graph_id, subject
+                )
                 logger.info(f"Stored subject metadata: {subject} for graph {graph_id}")
             except Exception as e:
                 logger.warning(f"Could not store subject metadata: {str(e)}")
@@ -242,75 +262,37 @@ def process_pdf(
         text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=1000, chunk_overlap=150
         )
-        refined_chunks = text_splitter.split_text(text_content)
-        logger.info(f"Split text into {len(refined_chunks)} chunks")
+        chunks = text_splitter.split_text(text_content)
+        total_chunks = len(chunks)
+        logger.info(f"Split text into {len(chunks)} chunks")
 
         # Process chunks in batches
-        batch_size = 10
-        total_chunks = len(refined_chunks)
+        CHUNKS_PER_BATCH = 15
         processed_chunks = 0
-        failed_chunks = []
+        failed_chunks = []  # TODO: Implement error handling in chat_generate_json to populate this list with any chunks that fail processing
 
-        cancelled = False
-        for i in range(0, total_chunks, batch_size):
-            # Check cancellation flag before each batch
-            if cancellation_requested():
-                logger.info(f"Processing cancelled for graph {graph_id}")
-                cancelled = True
-                break
+        # Build batches
+        batches = [
+            chunks[i : i + CHUNKS_PER_BATCH]
+            for i in range(0, len(chunks), CHUNKS_PER_BATCH)
+        ]
 
-            batch = refined_chunks[i : i + batch_size]
-            logger.info(
-                f"Processing batch {i // batch_size + 1} of {(total_chunks + batch_size - 1) // batch_size}"
-            )
+        # Run parallel JSON extractions
+        tasks = [chat_generate_json(batch, graph_id, subject) for batch in batches]
+        batch_results = await asyncio.gather(*tasks)
 
-            for chunk_idx, chunk in enumerate(batch, start=i):
-                # Check cancellation flag before each chunk
-                if cancellation_requested():
-                    logger.info(
-                        f"Processing cancelled for graph {graph_id} at chunk {chunk_idx}"
-                    )
-                    cancelled = True
-                    break
+        #  Flatten and merge results
+        all_nodes = []
+        all_rels = []
+        for res in batch_results:
+            all_nodes.extend(res.get("nodes", []))
+            all_rels.extend(res.get("relationships", []))
 
-                try:
-                    # Generate and execute Cypher query with graph_id and subject
-                    cypher_query = chat_generate_cypher(
-                        chunk, global_schema, graph_id, subject=subject
-                    )
-                    if cypher_query:
-                        cypher_query = remove_code_block_markers(cypher_query)
-                        neo4j_handler.execute_cypher(cypher_query)
-                        processed_chunks += 1
-                        logger.info(f"Processed chunk {processed_chunks} successfully")
-                except Exception as e:
-                    error_msg = f"Error processing chunk {chunk_idx}: {str(e)}"
-                    logger.error(error_msg)
-                    logger.error(f"Chunk content: {chunk[:200]}...")
-                    failed_chunks.append({"chunk_idx": chunk_idx, "error": str(e)})
-                    continue
+        # TODO: LLM output sanitization and validation to ensure we don't send malformed data to Neo4j that could cause crashes. This could include checks for required fields, data types, and value ranges in the generated nodes and relationships, as well as checking for duplicate node generation.
 
-            if cancelled:
-                break
-
-        if cancelled:
-            # Clean up and return early
-            neo4j_handler.close()
-            if file_path and os.path.exists(file_path):
-                os.remove(file_path)
-            logger.info(
-                f"Processing cancelled — {processed_chunks} chunks were processed before cancellation"
-            )
-            return JSONResponse(
-                status_code=499,
-                content={
-                    "status": "cancelled",
-                    "message": f"Processing was cancelled. {processed_chunks}/{total_chunks} chunks were processed.",
-                    "graph_id": graph_id,
-                    "processed_chunks": processed_chunks,
-                    "total_chunks": total_chunks,
-                },
-            )
+        # Single bulk write/upsert to Neo4J
+        neo4j_handler.bulk_upsert_graph(all_nodes, all_rels, graph_id)
+        processed_chunks = len(chunks) - len(failed_chunks)
 
         # Clean up
         neo4j_handler.close()
@@ -745,7 +727,8 @@ async def gen_questions(
         ..., description="The unique identifier of the graph to generate questions from"
     ),
 ) -> JSONResponse:
-    """/generate-questions endpoint - generates questions based on the content of the graph. This is a simple question generator that can be used for testing or as a fallback if the LangChain-based generator is not used.
+    """
+    /generate-questions endpoint - generates questions based on the content of the graph. This is a simple question generator that can be used for testing or as a fallback if the LangChain-based generator is not used.
 
     Args:
         graph_id (str, optional): The unique identifier of the graph to generate questions from.

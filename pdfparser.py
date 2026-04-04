@@ -1,7 +1,8 @@
 import io
 import logging
 import os
-from typing import Dict, List, Union
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -18,22 +19,28 @@ logger = logging.getLogger(__name__)
 
 class PDFParser:
     def __init__(
-        self, pdf_path: str, header_height: float = 0.1, footer_height: float = 0.1
+        self,
+        pdf_path: str,
+        header_height: Optional[float] = 0.1,
+        footer_height: Optional[float] = 0.1,
+        max_workers: Optional[int] = 8,
     ):
         """
         Initialize the PDF parser
 
         Args:
-            pdf_path (str): Path to the PDF file
-            header_height (float): Percentage of page height to ignore at top (default: 0.1 or 10%)
-            footer_height (float): Percentage of page height to ignore at bottom (default: 0.1 or 10%)
+            pdf_path (str): Path to the PDF file to be parsed
+            header_height (float, optional): Percentage of page height to ignore as header. Defaults to 0.1 (10%).
+            footer_height (float, optional): Percentage of page height to ignore as footer. Defaults to 0.1 (10%).
+            max_workers (int, optional): Maximum number of worker threads for parallel processing. Defaults to 8.
         """
         self.pdf_path = pdf_path
         self.header_height = header_height
         self.footer_height = footer_height
-        self.pdf = None
+        self.max_workers = max_workers
+        self._cache = None
 
-    def is_handwritten(self, page) -> bool:
+    def _page_is_handwritten(self, page) -> bool:
         """
         Check if a page contains handwritten content that would require OCR
         This is a basic implementation that can be enhanced based on specific needs
@@ -166,78 +173,132 @@ class PDFParser:
         return {"text": all_text, "tables": []}
 
     # ------------------------------------------------------------------
+    # PDF extraction helpers (non-handwritten path)
+    # ------------------------------------------------------------------
+
+    def _extract_single_page(
+        self,
+        pdf_bytes: bytes,
+        page_index: int,
+        header_height: float,
+        footer_height: float,
+    ) -> Tuple[int, Optional[str], List[pd.DataFrame], bool]:
+        """
+        Extract one page from an in-memory PDF.
+
+        Each thread receives the same raw bytes and wraps them in its own
+        BytesIO, so every thread has an independent file pointer. No disk
+        I/O races, no file-locking issues on Windows.
+
+        Args:
+            pdf_bytes: Raw bytes of the PDF file.
+            page_index: Index of the page to extract.
+            header_height: Percentage of page height to ignore at top.
+            footer_height: Percentage of page height to ignore at bottom.
+
+        Returns:
+            Tuple (page_index, extracted_text or None, list of tables, is_handwritten):
+        """
+        
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            page = pdf.pages[page_index]
+
+            # Get page dimensions and define a bounding box that excludes header and footer areas
+            height = page.height
+            bounding_box = (
+                0,
+                height * header_height,
+                page.width,
+                height * (1 - footer_height),
+            )
+            cropped = page.within_bbox(bounding_box)
+
+            # Extract tables first
+            tables: List[pd.DataFrame] = []
+            for raw in cropped.extract_tables() or []:
+                if raw and raw[0]:
+                    df = pd.DataFrame(raw[1:], columns=raw[0])
+                    df = df.replace("", pd.NA).dropna(how="all")
+                    tables.append(df)
+
+            text = (cropped.extract_text() or "").strip()
+            return page_index, text or None, tables
+
+    # ------------------------------------------------------------------
     # Public extraction API
     # ------------------------------------------------------------------
 
     def extract_content(self) -> Dict[str, Union[List[str], List[pd.DataFrame]]]:
         """
-        Extract content from the PDF while ignoring headers and footers
+        Extract all text and tables from the PDF using a thread pool.
+        Caches results after first extraction to speed up subsequent calls.
 
         Returns:
-            Dict containing lists of extracted text and tables
+            Dict: Dictionary with keys:
+            {
+                "text": List of extracted text strings (one per page),
+                "tables": List of pandas DataFrames containing extracted tables
+            }
         """
+        
+        if self._cache is not None:
+            return self._cache
+
         try:
-            with pdfplumber.open(self.pdf_path) as pdf:
-                self.pdf = pdf
-                all_text = []
-                all_tables = []
+            # Single disk read — all threads work from this bytes object.
+            with open(self.pdf_path, "rb") as f:
+                pdf_bytes = f.read()
 
-                for page in pdf.pages:
-                    # Check for handwritten content
-                    if self.is_handwritten(page):
-                        logger.info(
-                            "Handwritten content detected on page %d – switching to Document AI OCR.",
-                            page.page_number,
-                        )
-                        return self._extract_with_document_ai()
+            with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+                # Peek at first page to check if handwritten to determine extraction strategy
+                if self._page_is_handwritten(pdf.pages[0]):
+                    logger.info(
+                        "Handwritten content detected - switching to Document AI OCR."
+                    )
+                    # TODO: Perhaps switch to a hybrid approach, where the below OCR extraction is only done for singular pages.
+                    # Would make it cheaper token and time-wise
+                    # If this is implemented, move these ~10 lines of logic into _extract_single_page()
+                    self._cache = self._extract_with_document_ai()
+                    return self._cache
 
-                    # Get page dimensions
-                    height = page.height
-                    header_boundary = height * self.header_height
-                    footer_boundary = height * (1 - self.footer_height)
+                # Peek at page count
+                page_count = len(pdf.pages)
 
-                    # Extract content from the middle section of the page
-                    middle_section = {
-                        "top": header_boundary,
-                        "bottom": footer_boundary,
-                        "left": 0,
-                        "right": page.width,
-                    }
+            logger.info(f"Extracting {page_count} pages ({self.max_workers} workers)")
 
-                    # Extract tables first
-                    tables = page.within_bbox(
-                        (
-                            middle_section["left"],
-                            middle_section["top"],
-                            middle_section["right"],
-                            middle_section["bottom"],
-                        )
-                    ).extract_tables()
+            results: Dict[int, Tuple] = {}
+            with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                futures = {
+                    pool.submit(
+                        self._extract_single_page,
+                        pdf_bytes,
+                        index,
+                        self.header_height,
+                        self.footer_height,
+                    ): index
+                    for index in range(page_count)
+                }
+                for future in as_completed(futures):
+                    index = futures[future]
+                    try:
+                        results[index] = future.result()
+                    except Exception as e:
+                        logger.error(f"Page {index} failed: {e}")
+                        results[index] = (index, None, [])
 
-                    if tables:
-                        for table in tables:
-                            # Convert table to pandas DataFrame and clean it
-                            df = pd.DataFrame(table[1:], columns=table[0])
-                            df = df.replace("", pd.NA).dropna(how="all")
-                            all_tables.append(df)
+            all_text: List[str] = []
+            all_tables: List[pd.DataFrame] = []
+            for index in sorted(results.keys()):
+                _, text, tables = results[index]
+                if text:
+                    all_text.append(text)
+                all_tables.extend(tables)
 
-                    # Extract text excluding table areas
-                    text = page.within_bbox(
-                        (
-                            middle_section["left"],
-                            middle_section["top"],
-                            middle_section["right"],
-                            middle_section["bottom"],
-                        )
-                    ).extract_text()
-
-                    if text.strip():
-                        all_text.append(text.strip())
-
-                return {"text": all_text, "tables": all_tables}
+            self._cache = {"text": all_text, "tables": all_tables}
+            return self._cache
 
         except Exception as e:
-            logger.error(f"Error processing PDF: {str(e)}")
+            logger.error(f"Error processing PDF: {e}")
             raise
 
     def get_formatted_text(self) -> str:
@@ -247,6 +308,7 @@ class PDFParser:
         Returns:
             str: Formatted text content
         """
+        
         content = self.extract_content()
         return "\n\n".join(content["text"])
 
@@ -257,6 +319,7 @@ class PDFParser:
         Returns:
             List[pd.DataFrame]: List of pandas DataFrames containing table data
         """
+        
         content = self.extract_content()
         return content["tables"]
 
@@ -267,6 +330,7 @@ class PDFParser:
         Args:
             output_path (str): Path to save the Excel file
         """
+        
         tables = self.get_tables()
         if not tables:
             logger.warning("No tables found in the PDF")
