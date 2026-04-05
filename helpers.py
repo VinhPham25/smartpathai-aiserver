@@ -17,6 +17,11 @@ load_dotenv(".env")
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL")
+if OPENAI_BASE_URL:
+    # Configure global OpenAI SDK base URL for module-level calls (chat/embeddings).
+    openai.base_url = OPENAI_BASE_URL
+
 
 def update_schema(cypher_query, global_schema):
     """ Extracts node labels and relationship types from a Cypher query to update the schema. """
@@ -119,7 +124,7 @@ def classify_document_subject(text: str) -> str:
     
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",
+            model="cx/gpt-5.4-mini",
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=10
@@ -230,7 +235,7 @@ def chat_generate_cypher(text, global_schema, graph_id, subject: Optional[str] =
     
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o",
+            model="cx/gpt-5.4-mini",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -388,7 +393,7 @@ def chat_generate_conversation_response(user_prompt, graph_id):
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",  # Using gpt-4o-mini for higher rate limits and lower cost
+            model="cx/gpt-5.4-mini",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -489,7 +494,10 @@ async def verify_user_answer(question: str, user_answer: str, correct_answer: st
         raise ValueError("OpenAI API key not found in environment variables")
 
     from openai import AsyncOpenAI
-    client = AsyncOpenAI(api_key=api_key)
+    client = AsyncOpenAI(
+        api_key=api_key,
+        base_url=OPENAI_BASE_URL or None
+    )
 
     prompt = f"""
     You are an AI grader. Your task is to evaluate a user's answer to a question based on a provided correct answer.
@@ -511,7 +519,7 @@ async def verify_user_answer(question: str, user_answer: str, correct_answer: st
 
     try:
         completion = await client.chat.completions.create(
-            model="gpt-4o",
+            model="cx/gpt-5.4-mini",
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
         )
@@ -1025,7 +1033,12 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
     driver = get_driver()
     try:
         with driver.session() as session:
-            llm = ChatOpenAI(temperature=0.7, model="gpt-4o")
+            llm = ChatOpenAI(
+                temperature=0.7,
+                model="cx/gpt-5.4-mini",
+                api_key=os.getenv("OPENAI_API_KEY"),
+                base_url=OPENAI_BASE_URL or None
+            )
             used_topics = set()
             questions = []
             attempts = 0
