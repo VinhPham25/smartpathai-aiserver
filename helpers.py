@@ -124,7 +124,7 @@ def classify_document_subject(text: str) -> str:
     
     try:
         response = openai.chat.completions.create(
-            model="cx/gpt-5.4-mini",
+            model="cx/gpt-5.1-codex-mini",
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=10
@@ -235,7 +235,7 @@ def chat_generate_cypher(text, global_schema, graph_id, subject: Optional[str] =
     
     try:
         response = openai.chat.completions.create(
-            model="cx/gpt-5.4-mini",
+            model="cx/gpt-5.1-codex-mini",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -393,7 +393,7 @@ def chat_generate_conversation_response(user_prompt, graph_id):
 
     try:
         response = openai.chat.completions.create(
-            model="cx/gpt-5.4-mini",
+            model="cx/gpt-5.1-codex-mini",
             messages=[{"role": "user", "content": prompt}],
         )
 
