@@ -20,7 +20,8 @@ from neo4j import  Driver
 from dotenv import load_dotenv
 import os
 import openai
-load_dotenv(".env")
+ENV_PATH = os.path.join(os.path.dirname(__file__), ".env")
+load_dotenv(ENV_PATH)
 import pdfplumber
 import pandas as pd
 from PIL import Image
@@ -281,5 +282,4 @@ class PDFParser:
                 df.to_excel(writer, sheet_name=f'Table_{i+1}', index=False)
 
         logger.info(f"Tables saved to {output_path}")
-
 

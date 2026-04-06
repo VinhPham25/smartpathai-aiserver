@@ -36,7 +36,6 @@ This application takes academic PDFs as input, processes them using natural lang
 3. Create a `.env` file in the root directory with the following variables:
    ```
    OPENAI_API_KEY=your_openai_api_key
-   OPENAI_BASE_URL=https://api.openai.com/v1
    NEO4J_URI=your_neo4j_uri
    NEO4J_USERNAME=your_neo4j_username
    NEO4J_PASSWORD=your_neo4j_password

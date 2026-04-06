@@ -39,7 +39,6 @@ cp dockerFiles/.env.example ./.env
 - `NEO4J_USERNAME`
 - `NEO4J_PASSWORD`
 - `OPENAI_API_KEY`
-- `OPENAI_BASE_URL`
 
 3. Build and run:
 
@@ -67,7 +66,6 @@ cp smartpathai-aiserver/dockerFiles/.env.example ./.env
 - `NEO4J_USERNAME`
 - `NEO4J_PASSWORD`
 - `OPENAI_API_KEY`
-- `OPENAI_BASE_URL`
 
 3. Run build mode:
 

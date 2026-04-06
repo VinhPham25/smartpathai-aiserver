@@ -19,7 +19,8 @@ from dotenv import load_dotenv
 from pydantic import BaseModel
 
 # Load environment variables
-load_dotenv(".env")
+ENV_PATH = os.path.join(os.path.dirname(__file__), ".env")
+load_dotenv(ENV_PATH)
 
 
 # Configure logging

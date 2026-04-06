@@ -13,14 +13,10 @@ from langchain_openai import ChatOpenAI
 
 from Neo4jHandler import Neo4jHandler
 
-load_dotenv(".env")
+ENV_PATH = os.path.join(os.path.dirname(__file__), ".env")
+load_dotenv(ENV_PATH)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL")
-if OPENAI_BASE_URL:
-    # Configure global OpenAI SDK base URL for module-level calls (chat/embeddings).
-    openai.base_url = OPENAI_BASE_URL
 
 
 def update_schema(cypher_query, global_schema):
@@ -124,7 +120,7 @@ def classify_document_subject(text: str) -> str:
     
     try:
         response = openai.chat.completions.create(
-            model="cx/gpt-5.1-codex-mini",
+            model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=10
@@ -235,7 +231,7 @@ def chat_generate_cypher(text, global_schema, graph_id, subject: Optional[str] =
     
     try:
         response = openai.chat.completions.create(
-            model="cx/gpt-5.1-codex-mini",
+            model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -393,7 +389,7 @@ def chat_generate_conversation_response(user_prompt, graph_id):
 
     try:
         response = openai.chat.completions.create(
-            model="cx/gpt-5.1-codex-mini",
+            model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -478,7 +474,7 @@ def showGraph(graph_id):
 
 # Create driver function to get fresh connection
 def get_driver():
-    load_dotenv(".env")  # Reload environment variables
+    load_dotenv(ENV_PATH)  # Reload environment variables
     return GraphDatabase.driver(
         os.environ["NEO4J_URI"],
         auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"])
@@ -496,7 +492,6 @@ async def verify_user_answer(question: str, user_answer: str, correct_answer: st
     from openai import AsyncOpenAI
     client = AsyncOpenAI(
         api_key=api_key,
-        base_url=OPENAI_BASE_URL or None
     )
 
     prompt = f"""
@@ -519,7 +514,7 @@ async def verify_user_answer(question: str, user_answer: str, correct_answer: st
 
     try:
         completion = await client.chat.completions.create(
-            model="cx/gpt-5.4-mini",
+            model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
         )
@@ -1035,9 +1030,8 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
         with driver.session() as session:
             llm = ChatOpenAI(
                 temperature=0.7,
-                model="cx/gpt-5.4-mini",
+                model="gpt-4o-mini",
                 api_key=os.getenv("OPENAI_API_KEY"),
-                base_url=OPENAI_BASE_URL or None
             )
             used_topics = set()
             questions = []
