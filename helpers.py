@@ -13,7 +13,8 @@ from langchain_openai import ChatOpenAI
 
 from Neo4jHandler import Neo4jHandler
 
-load_dotenv(".env")
+ENV_PATH = os.path.join(os.path.dirname(__file__), ".env")
+load_dotenv(ENV_PATH)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -354,7 +355,7 @@ def chat_generate_cypher(text, global_schema, graph_id, subject: Optional[str] =
     
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o",
+            model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -512,7 +513,7 @@ def chat_generate_conversation_response(user_prompt, graph_id):
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",  # Using gpt-4o-mini for higher rate limits and lower cost
+            model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -597,7 +598,7 @@ def showGraph(graph_id):
 
 # Create driver function to get fresh connection
 def get_driver():
-    load_dotenv(".env")  # Reload environment variables
+    load_dotenv(ENV_PATH)  # Reload environment variables
     return GraphDatabase.driver(
         os.environ["NEO4J_URI"],
         auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"])
@@ -613,7 +614,9 @@ async def verify_user_answer(question: str, user_answer: str, correct_answer: st
         raise ValueError("OpenAI API key not found in environment variables")
 
     from openai import AsyncOpenAI
-    client = AsyncOpenAI(api_key=api_key)
+    client = AsyncOpenAI(
+        api_key=api_key,
+    )
 
     prompt = f"""
     You are an AI grader. Your task is to evaluate a user's answer to a question based on a provided correct answer.
@@ -635,7 +638,7 @@ async def verify_user_answer(question: str, user_answer: str, correct_answer: st
 
     try:
         completion = await client.chat.completions.create(
-            model="gpt-4o",
+            model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
         )
@@ -1149,7 +1152,11 @@ def generate_langchain_questions(graph_id: str, num_questions: int = 5, progress
     driver = get_driver()
     try:
         with driver.session() as session:
-            llm = ChatOpenAI(temperature=0.7, model="gpt-4o")
+            llm = ChatOpenAI(
+                temperature=0.7,
+                model="gpt-4o-mini",
+                api_key=os.getenv("OPENAI_API_KEY"),
+            )
             used_topics = set()
             questions = []
             attempts = 0
