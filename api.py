@@ -13,7 +13,7 @@ from Neo4jHandler import Neo4jHandler
 from helpers import (chat_generate_cypher, chat_generate_conversation_response, generate_questions, 
                   generate_questions_with_answers, generate_langchain_questions, remove_code_block_markers, 
                   showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress,
-                  extract_center_name_from_chunk, ensure_center_based_structure)
+                  extract_center_name_from_chunk, ensure_center_based_structure, ensure_unique_named_nodes)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
@@ -235,8 +235,13 @@ def process_pdf(
                     continue
 
 
-        # Post-process once after all chunks: enforce one center and connect orphans
+        # Post-process once after all chunks:
+        # 1) merge duplicate named nodes regardless of label
+        # 2) enforce one center and connect orphans
         try:
+            merged_groups = ensure_unique_named_nodes(graph_id, neo4j_handler)
+            logger.info(f"Merged {merged_groups} duplicate-name groups for graph {graph_id}")
+
             ensure_center_based_structure(graph_id, neo4j_handler)
             logger.info(f"Ensured center-based structure for graph {graph_id}")
 

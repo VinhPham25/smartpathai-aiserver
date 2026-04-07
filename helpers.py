@@ -140,6 +140,35 @@ def ensure_center_based_structure(graph_id: str, neo4j_handler) -> None:
             """, {"cid": center_id, "gid": graph_id, "ids": list(ids)})
 
 
+def ensure_unique_named_nodes(graph_id: str, neo4j_handler) -> int:
+    """
+    Merge duplicate named nodes across labels within a graph.
+    Identity key: normalized(name) + graphId, regardless of label.
+    Requires APOC (apoc.refactor.mergeNodes).
+    Returns number of duplicate groups merged.
+    """
+    with neo4j_handler.driver.session() as session:
+        row = session.run("""
+            MATCH (n)
+            WHERE n.graphId = $gid
+              AND n.name IS NOT NULL
+              AND trim(toString(n.name)) <> ''
+              AND NOT n:GraphMetadata
+            WITH toLower(trim(toString(n.name))) AS norm, n
+            ORDER BY elementId(n)
+            WITH norm, collect(n) AS nodes
+            WHERE size(nodes) > 1
+            WITH norm, nodes, head([x IN nodes WHERE x.name IS NOT NULL | x.name]) AS canonical_name
+            CALL apoc.refactor.mergeNodes(
+                nodes,
+                {mergeRels: true, properties: 'discard', produceSelfRel: false}
+            ) YIELD node
+            SET node.name = canonical_name, node.graphId = $gid
+            RETURN count(*) AS mergedGroups
+        """, {"gid": graph_id}).single()
+        return row["mergedGroups"] if row and row["mergedGroups"] is not None else 0
+
+
 def classify_document_subject(text: str) -> str:
     """
     Classify the subject type of a document based on its content.
