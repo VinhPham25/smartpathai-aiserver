@@ -12,7 +12,8 @@ from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
 from helpers import (chat_generate_cypher, chat_generate_conversation_response, generate_questions, 
                   generate_questions_with_answers, generate_langchain_questions, remove_code_block_markers, 
-                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress)
+                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress,
+                  extract_center_name_from_chunk, ensure_center_based_structure, ensure_unique_named_nodes)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
@@ -181,6 +182,13 @@ def process_pdf(
         refined_chunks = text_splitter.split_text(text_content)
         logger.info(f"Split text into {len(refined_chunks)} chunks")
 
+        # Extract center name from first chunk so all chunks can MERGE the same center Topic
+        center_name = None
+        if refined_chunks:
+            center_name = extract_center_name_from_chunk(refined_chunks[0])
+            if center_name:
+                logger.info(f"Center name from first chunk: {center_name}")
+
         # Process chunks in batches
         batch_size = 10
         total_chunks = len(refined_chunks)
@@ -207,7 +215,13 @@ def process_pdf(
 
                 try:
                     # Generate and execute Cypher query with graph_id and subject
-                    cypher_query = chat_generate_cypher(chunk, global_schema, graph_id, subject=subject)
+                    cypher_query = chat_generate_cypher(
+                        chunk,
+                        global_schema,
+                        graph_id,
+                        subject=subject,
+                        center_name=center_name,
+                    )
                     if cypher_query:
                         cypher_query = remove_code_block_markers(cypher_query)
                         neo4j_handler.execute_cypher(cypher_query)
@@ -220,8 +234,44 @@ def process_pdf(
                     failed_chunks.append({"chunk_idx": chunk_idx, "error": str(e)})
                     continue
 
-            if cancelled:
-                break
+
+        # Post-process once after all chunks:
+        # 1) merge duplicate named nodes regardless of label
+        # 2) enforce one center and connect orphans
+        try:
+            merged_groups = ensure_unique_named_nodes(graph_id, neo4j_handler)
+            logger.info(f"Merged {merged_groups} duplicate-name groups for graph {graph_id}")
+
+            ensure_center_based_structure(graph_id, neo4j_handler)
+            logger.info(f"Ensured center-based structure for graph {graph_id}")
+
+            # Lightweight verification (single query, no retry) to reduce overhead
+            with neo4j_handler.driver.session() as session:
+                verify_row = session.run("""
+                    CALL {
+                        MATCH (c:Topic)
+                        WHERE c.graphId = $gid AND c.isCenter = true
+                        RETURN count(c) AS centerCount
+                    }
+                    CALL {
+                        MATCH (c:Topic)
+                        WHERE c.graphId = $gid AND c.isCenter = true
+                        WITH c LIMIT 1
+                        MATCH (n)
+                        WHERE n.graphId = $gid AND n <> c AND NOT (c)-[*..15]-(n)
+                        RETURN count(n) AS orphanCount
+                    }
+                    RETURN centerCount, orphanCount
+                """, {"gid": graph_id}).single()
+                center_count = verify_row["centerCount"] if verify_row else 0
+                orphan_count = verify_row["orphanCount"] if verify_row else 0
+
+            if center_count != 1 or orphan_count > 0:
+                logger.warning(
+                    f"Postprocess verification: center_count={center_count}, orphan_count={orphan_count}"
+                )
+        except Exception as e:
+            logger.error(f"Error ensuring center-based structure: {str(e)}")
 
         if cancelled:
             # Clean up and return early
