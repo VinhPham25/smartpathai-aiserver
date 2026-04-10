@@ -57,14 +57,6 @@ _cancel_generation = 0
 _cancel_lock = threading.Lock()
 
 
-@app.get("/test")
-async def test():
-    logger.info("Test endpoint called")
-    logger.error("This is a test error log")
-    PDFParser.test_pdf_parsing()  # Test the PDF parsing functionality
-    return {"message": "Test endpoint is working!"}
-
-
 @deprecated(
     "Cancellation functionality currently incompatible with batch processing. Will re-enable once we have a more robust solution in place."
 )
@@ -281,16 +273,27 @@ async def process_pdf(
         failed_chunks = []  # TODO: Implement error handling in chat_generate_json to populate this list with any chunks that fail processing
 
         # Build batches
+        logger.info(f"Building batches with up to {CHUNKS_PER_BATCH} chunks each")
         batches = [
             chunks[i : i + CHUNKS_PER_BATCH]
             for i in range(0, len(chunks), CHUNKS_PER_BATCH)
         ]
 
         # Run parallel JSON extractions
-        tasks = [chat_generate_json(batch, graph_id, subject) for batch in batches]
+        logger.info(
+            f"Processing {len(batches)} batches with up to {CHUNKS_PER_BATCH} chunks each"
+        )
+        tasks = [
+            chat_generate_json(batch, graph_id, subject, num)
+            for num, batch in enumerate(batches)
+        ]
         batch_results = await asyncio.gather(*tasks)
+        logger.info("Completed processing all batches")
 
         #  Flatten and merge results
+        logger.info(
+            "Extracting and merging nodes and relationships from batch json results"
+        )
         all_nodes = []
         all_rels = []
         for res in batch_results:
@@ -300,8 +303,14 @@ async def process_pdf(
         # TODO: LLM output sanitization and validation to ensure we don't send malformed data to Neo4j that could cause crashes. This could include checks for required fields, data types, and value ranges in the generated nodes and relationships, as well as checking for duplicate node generation.
 
         # Single bulk write/upsert to Neo4J
+        logger.info(
+            f"Upserting {len(all_nodes)} nodes and {len(all_rels)} relationships into Neo4j"
+        )
         neo4j_handler.bulk_upsert_graph(all_nodes, all_rels, graph_id)
         processed_chunks = len(chunks) - len(failed_chunks)
+        logger.info(
+            f"Bulk upsert completed for graph {graph_id}. Processed chunks: {processed_chunks}, Failed chunks: {len(failed_chunks)}"
+        )
 
         # Clean up Neo4J
         neo4j_handler.close()
@@ -334,7 +343,7 @@ async def process_pdf(
         return JSONResponse(response_data)
 
     except Exception as e:
-        error_msg = f"Error processing PDF: {str(e)}"
+        error_msg = f"Error processing PDF: {e}"
         logger.error(error_msg)
         # Try to clean up the file if it exists
         try:

@@ -28,8 +28,9 @@ logger = logging.getLogger(__name__)
 logger.propagate = True
 
 # Initialize OpenAI client
-openai.base_url = os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1")
-async_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+openai.api_key = os.getenv("OPENAI_API_KEY")
+openai.base_url = os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1/")
+async_client = AsyncOpenAI(api_key=openai.api_key, base_url=openai.base_url)
 
 
 def update_schema(cypher_query: str, global_schema: dict):
@@ -252,7 +253,9 @@ def load_prompt_file(subject: str) -> str:
         raise
 
 
-async def chat_generate_json(chunks: List[str], graph_id: str, subject: str):
+async def chat_generate_json(
+    chunks: List[str], graph_id: str, subject: str, batch_num: int
+) -> Dict[str, List[Dict]]:
     """
     Generate structured JSON output from text chunks using subject-specific prompts.
     This function is designed to replace chat_generate_cypher for better structured output and more robust handling of LLM responses.
@@ -261,6 +264,7 @@ async def chat_generate_json(chunks: List[str], graph_id: str, subject: str):
         chunks (List[str]): List of text chunks to process
         graph_id (str): The graph ID
         subject (str): The subject type (math, science, english, history, or default) to determine which prompt template to use
+        batch_num (int): The batch number for logging purposes
 
     Returns:
         Dict: A dictionary with 'nodes' and 'relationships' keys containing lists of generated nodes and relationships:
@@ -284,8 +288,6 @@ async def chat_generate_json(chunks: List[str], graph_id: str, subject: str):
 
     """
 
-    combined_text = "\n\n".join(chunks)
-
     # 1. Map the subject to your specific prompt files
     prompt_mapping = {
         "english": "generate_cypher_prompts/englishPrompt.txt",
@@ -307,41 +309,56 @@ async def chat_generate_json(chunks: List[str], graph_id: str, subject: str):
         with open("generate_cypher_prompts/basePrompt.txt", "r") as f:
             base_prompt_content = f.read()
 
+    combined_text = "\n\n".join(chunks)
+
     # 3. Inject the JSON requirement while keeping your structural rules
     # We strip the "Output: only raw cypher" part of your text files mentally
     # by appending a strong override at the end.
-    full_prompt = f"""
-    {base_prompt_content.format(graph_id=graph_id, schema_summary="None", text="")}
-    
-    ---
-    STRICT JSON OUTPUT INSTRUCTIONS:
-    1. Ignore the instruction to "Output only raw Cypher". Output ONLY a JSON object.
-    2. EVERY node must have a 'name' property. 
-       - For Definitions: Use the term being defined as the 'name'.
-       - For Examples: Use a short 3-5 word summary as the 'name'.
-    3. Ensure 'label' matches the types defined in the rules above (e.g., Topic, Event, Formula).
-    4. Include 'properties' as a flat dictionary.
-    
-    JSON Structure:
-    {{
-      "nodes": [
-        {{ "label": "Topic", "name": "...", "properties": {{ "confidence": 0.5, "description": "..." }} }}
-      ],
-      "relationships": [
-        {{ "source": "Name A", "target": "Name B", "type": "CONNECTED_TO" }}
-      ]
-    }}
+    instructions = base_prompt_content.replace("{graph_id}", graph_id)
+    instructions = instructions.replace("{schema_summary}", "None")
+    instructions = instructions.replace("{text}", "")
 
-    Text:
-    {combined_text}
-    """
+    full_prompt = f"""
+{instructions}
+
+---
+STRICT JSON OUTPUT INSTRUCTIONS:
+1. Ignore the instruction to "Output only raw Cypher". Output ONLY a JSON object.
+2. EVERY node must have a 'name' property. 
+3. Ensure 'label' matches types (e.g., Topic, Event, Formula).
+4. Include 'properties' as a flat dictionary.
+
+JSON Structure:
+{{
+  "nodes": [
+    {{ "label": "Topic", "name": "...", "properties": {{ "confidence": 0.5, "description": "..." }} }}
+  ],
+  "relationships": [
+    {{ "source": "Name A", "target": "Name B", "type": "CONNECTED_TO" }}
+  ]
+}}
+
+Text:
+{combined_text}
+"""
 
     response = await async_client.chat.completions.create(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": full_prompt}],
         response_format={"type": "json_object"},
     )
-    return json.loads(response.choices[0].message.content)
+    try:
+        json_output = response.choices[0].message.content.strip()
+        data = json.loads(json_output)
+        logger.info(
+            f"Batch {batch_num}: Successfully received JSON output from LLM with {len(data.get('nodes', []))} nodes and {len(data.get('relationships', []))} relationships."
+        )
+        return data
+    except json.JSONDecodeError as e:
+        logger.error(f"Batch {batch_num}: Failed to parse JSON output: {str(e)}")
+        logger.debug(f"Batch {batch_num}: Raw GPT output: {json_output}")
+        # Return empty results on failure to parse
+        return {"nodes": [], "relationships": []}
 
 
 @deprecated(

@@ -21,3 +21,4 @@ tests
 just
 benchmarks/samples/
 *.log
+justfile
