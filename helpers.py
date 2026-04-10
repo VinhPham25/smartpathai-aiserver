@@ -4,7 +4,6 @@ import os
 import random
 from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
-from typing_extensions import deprecated
 
 import neo4j
 import numpy as np
@@ -13,10 +12,13 @@ from dotenv import load_dotenv
 from langchain.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
 from neo4j import GraphDatabase
+from Neo4jHandler import Neo4jHandler
 from openai import AsyncOpenAI
+from typing_extensions import deprecated
 
 # Load environment variables
-load_dotenv(".env")
+ENV_PATH = os.path.join(os.path.dirname(__file__), ".env")
+load_dotenv(ENV_PATH)
 
 # Configure logging
 logging.basicConfig(
@@ -151,6 +153,119 @@ def store_graph_metadata(graph_id: str, subject: str):
         driver.close()
 
 
+def ensure_center_based_structure(graph_id: str, neo4j_handler: Neo4jHandler):
+    """
+    Light post-processing (run once after all chunks): one center and connect orphans.
+    No size manipulation is performed.
+
+    Args:
+        graph_id (str): The unique identifier for the graph to ensure center-based structure for.
+        neo4j_handler (Neo4jHandler): The Neo4j handler for managing the database connection.
+    """
+
+    with neo4j_handler.driver.session() as session:
+        r = session.run(
+            """
+            MATCH (c:Topic) WHERE c.graphId = $graph_id AND c.isCenter = true
+            WITH count(c) AS cnt, collect(c)[0] AS one
+            RETURN cnt, CASE WHEN cnt = 1 THEN elementId(one) ELSE null END AS center_id
+        """,
+            {"graph_id": graph_id},
+        )
+        row = r.single()
+        count = row["cnt"] if row else 0
+        center_id = row["center_id"] if row and row["center_id"] else None
+
+        if count != 1:
+            session.run(
+                "MATCH (n) WHERE n.graphId = $graph_id SET n.isCenter = false",
+                {"graph_id": graph_id},
+            )
+            pick = session.run(
+                """
+                MATCH (t:Topic) WHERE t.graphId = $graph_id
+                WITH t ORDER BY size([(t)-[]-() | 1]) DESC LIMIT 1
+                RETURN elementId(t) AS center_id
+            """,
+                {"graph_id": graph_id},
+            ).single()
+            if pick and pick["center_id"]:
+                center_id = pick["center_id"]
+                session.run(
+                    "MATCH (c) WHERE elementId(c) = $cid SET c.isCenter = true",
+                    {"cid": center_id},
+                )
+
+        if center_id:
+            session.run(
+                "MATCH (t:Topic) WHERE t.graphId = $gid AND elementId(t) <> $cid SET t.isCenter = false",
+                {"gid": graph_id, "cid": center_id},
+            )
+
+        if center_id:
+            reachable = session.run(
+                """
+                MATCH (center) WHERE elementId(center) = $cid
+                OPTIONAL MATCH (center)-[*..15]-(r)
+                WITH collect(DISTINCT elementId(r)) AS ids
+                RETURN ids
+            """,
+                {"cid": center_id},
+            ).single()
+            ids = (
+                {x for x in (reachable.get("ids") or []) if x} | {center_id}
+                if reachable
+                else {center_id}
+            )
+            session.run(
+                """
+                MATCH (center) WHERE elementId(center) = $cid
+                MATCH (n) WHERE n.graphId = $gid AND n <> center AND NOT elementId(n) IN $ids
+                MERGE (center)-[r:RELATED_TO]->(n) SET r.graphId = $gid
+            """,
+                {"cid": center_id, "gid": graph_id, "ids": list(ids)},
+            )
+
+
+def ensure_unique_named_nodes(graph_id: str, neo4j_handler: Neo4jHandler) -> int:
+    """
+    Merge duplicate named nodes across labels within a graph.
+    Identity key: normalized(name) + graphId, regardless of label.
+    Requires APOC (apoc.refactor.mergeNodes).
+
+    Args:
+        graph_id (str): The unique identifier for the graph to ensure unique named nodes for.
+        neo4j_handler (Neo4jHandler): The Neo4j handler for managing the database connection.
+
+    Returns:
+        int: The number of groups of duplicate nodes that were merged.
+    """
+
+    with neo4j_handler.driver.session() as session:
+        row = session.run(
+            """
+            MATCH (n)
+            WHERE n.graphId = $gid
+              AND n.name IS NOT NULL
+              AND trim(toString(n.name)) <> ''
+              AND NOT n:GraphMetadata
+            WITH toLower(trim(toString(n.name))) AS norm, n
+            ORDER BY elementId(n)
+            WITH norm, collect(n) AS nodes
+            WHERE size(nodes) > 1
+            WITH norm, nodes, head([x IN nodes WHERE x.name IS NOT NULL | x.name]) AS canonical_name
+            CALL apoc.refactor.mergeNodes(
+                nodes,
+                {mergeRels: true, properties: 'discard', produceSelfRel: false}
+            ) YIELD node
+            SET node.name = canonical_name, node.graphId = $gid
+            RETURN count(*) AS mergedGroups
+        """,
+            {"gid": graph_id},
+        ).single()
+        return row["mergedGroups"] if row and row["mergedGroups"] is not None else 0
+
+
 def classify_document_subject(text: str) -> str:
     """
     Classify the subject type of a document based on its content.
@@ -253,8 +368,55 @@ def load_prompt_file(subject: str) -> str:
         raise
 
 
+def extract_center_name_from_chunk(first_chunk: str) -> Optional[str]:
+    """
+    Extract a single main-topic phrase from the first chunk of a document.
+    Used so all chunks can MERGE the same center Topic.
+
+
+    Args:
+        first_chunk (str): The text of the first chunk of the document to analyze for center name extraction.
+
+    Returns:
+        Optional[str]: A short phrase representing the main topic or title of the document, or None if it cannot be determined.
+    """
+
+    if not first_chunk or not first_chunk.strip():
+        return None
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        logger.warning("OpenAI API key not found, cannot extract center name")
+        return None
+    openai.api_key = api_key
+    sample = (first_chunk[:3000] + "...") if len(first_chunk) > 3000 else first_chunk
+    try:
+        response = openai.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {
+                    "role": "user",
+                    "content": (
+                        "From the following text (first section of a document), output a single short phrase "
+                        "that is the main topic or document title (e.g. 'Introduction to Artificial Intelligence' or 'Linear Algebra'). "
+                        "Output only that phrase, no quotes or explanation.\n\n"
+                        + sample
+                    ),
+                }
+            ],
+        )
+        name = (response.choices[0].message.content or "").strip().strip("\"'")
+        return name if name else None
+    except Exception as e:
+        logger.warning(f"Could not extract center name from first chunk: {e}")
+        return None
+
+
 async def chat_generate_json(
-    chunks: List[str], graph_id: str, subject: str, batch_num: int
+    chunks: List[str],
+    graph_id: str,
+    subject: str,
+    batch_num: int,
+    center_name: Optional[str] = None,
 ) -> Dict[str, List[Dict]]:
     """
     Generate structured JSON output from text chunks using subject-specific prompts.
@@ -265,6 +427,7 @@ async def chat_generate_json(
         graph_id (str): The graph ID
         subject (str): The subject type (math, science, english, history, or default) to determine which prompt template to use
         batch_num (int): The batch number for logging purposes
+        center_name (Optional[str]): The name of the center topic to reuse.
 
     Returns:
         Dict: A dictionary with 'nodes' and 'relationships' keys containing lists of generated nodes and relationships:
@@ -315,33 +478,58 @@ async def chat_generate_json(
     # We strip the "Output: only raw cypher" part of your text files mentally
     # by appending a strong override at the end.
     instructions = base_prompt_content.replace("{graph_id}", graph_id)
-    instructions = instructions.replace("{schema_summary}", "None")
+    instructions = instructions.replace(
+        "{schema_summary}", "None"
+    )  # TODO: We can enhance this later by maintaining a global schema summary
     instructions = instructions.replace("{text}", "")
 
+    # 3.5 Build center instruction: reuse one center by name (from first chunk) or define it in this chunk.
+    if center_name and center_name.strip():
+        center_instruction = (
+            f"The center Topic is already defined. Use exactly this so the SAME node is reused: "
+            f'MERGE (center:Topic {{name: "{center_name.strip()}", graphId: "{graph_id}"}}) '
+            "ON CREATE SET center.topicID = apoc.create.uuid(), center.confidence = 0.5, center.isCenter = true "
+            "ON MATCH SET center.isCenter = true. "
+            "Then connect every new node in this chunk to center (directly or via nodes already linked to center)."
+        )
+    else:
+        center_instruction = (
+            "Define the single center Topic from the text (e.g. chapter or document title). "
+            f'Use MERGE (center:Topic {{name: <your choice>, graphId: "{graph_id}"}}) '
+            "ON CREATE SET center.topicID = apoc.create.uuid(), center.confidence = 0.5, center.isCenter = true "
+            "ON MATCH SET center.isCenter = true. "
+            "Match only on name and graphId so the same center is reused in later chunks. "
+            "Connect all nodes in this chunk to center."
+        )
+
+    # Format the prompt template with graph_id, schema_summary, text, and center instruction
+    instructions = instructions.replace("center_instruction", center_instruction)
+
     full_prompt = f"""
-{instructions}
+        {instructions}
 
----
-STRICT JSON OUTPUT INSTRUCTIONS:
-1. Ignore the instruction to "Output only raw Cypher". Output ONLY a JSON object.
-2. EVERY node must have a 'name' property. 
-3. Ensure 'label' matches types (e.g., Topic, Event, Formula).
-4. Include 'properties' as a flat dictionary.
+        ---
+        STRICT JSON OUTPUT INSTRUCTIONS:
+        1. Ignore the instruction to "Output only raw Cypher". Output ONLY a JSON object.
+        2. EVERY node must have a 'name' property. 
+        3. Ensure 'label' matches types (e.g., Topic, Event, Formula).
+        4. Include 'properties' as a flat dictionary.
 
-JSON Structure:
-{{
-  "nodes": [
-    {{ "label": "Topic", "name": "...", "properties": {{ "confidence": 0.5, "description": "..." }} }}
-  ],
-  "relationships": [
-    {{ "source": "Name A", "target": "Name B", "type": "CONNECTED_TO" }}
-  ]
-}}
+        JSON Structure:
+        {{
+        "nodes": [
+            {{ "label": "Topic", "name": "...", "properties": {{ "confidence": 0.5, "description": "..." }} }}
+        ],
+        "relationships": [
+            {{ "source": "Name A", "target": "Name B", "type": "CONNECTED_TO" }}
+        ]
+        }}
 
-Text:
-{combined_text}
-"""
+        Text:
+        {combined_text}
+        """
 
+    # 4. Send the prompt to GPT and parse the JSON response
     response = await async_client.chat.completions.create(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": full_prompt}],
@@ -365,8 +553,12 @@ Text:
     "This function is being replaced by chat_generate_json which provides structured JSON output instead of raw Cypher."
 )
 def chat_generate_cypher(
-    text: str, global_schema: dict, graph_id: str, subject: Optional[str] = None
-):
+    text: str,
+    global_schema: dict,
+    graph_id: str,
+    subject: Optional[str] = None,
+    center_name: Optional[str] = None,
+) -> str:
     """
     Generate a Cypher query from text using subject-specific prompts.
 
@@ -376,6 +568,10 @@ def chat_generate_cypher(
         graph_id (str): The graph ID
         subject (Optional[str]): Optional subject type (math, science, english, history).
                                  If not provided, will try to retrieve from graph metadata or classify from text.
+        center_name (Optional[str]): The name of the center topic to reuse.
+
+    Returns:
+        str: The generated Cypher query to create nodes and relationships in Neo4j based on the input text and subject-specific prompt.
     """
 
     api_key = os.getenv("OPENAI_API_KEY")
@@ -414,15 +610,36 @@ def chat_generate_cypher(
         )
         prompt_template = load_prompt_file("default")
 
-    # Format the prompt template with graph_id, schema_summary, and text
-    # The prompt templates use {graph_id}, {schema_summary}, and {text} as placeholders
+    # Build center instruction: reuse one center by name (from first chunk) or define it in this chunk.
+    if center_name and center_name.strip():
+        center_instruction = (
+            f"The center Topic is already defined. Use exactly this so the SAME node is reused: "
+            f'MERGE (center:Topic {{name: "{center_name.strip()}", graphId: "{graph_id}"}}) '
+            "ON CREATE SET center.topicID = apoc.create.uuid(), center.confidence = 0.5, center.isCenter = true "
+            "ON MATCH SET center.isCenter = true. "
+            "Then connect every new node in this chunk to center (directly or via nodes already linked to center)."
+        )
+    else:
+        center_instruction = (
+            "Define the single center Topic from the text (e.g. chapter or document title). "
+            f'Use MERGE (center:Topic {{name: <your choice>, graphId: "{graph_id}"}}) '
+            "ON CREATE SET center.topicID = apoc.create.uuid(), center.confidence = 0.5, center.isCenter = true "
+            "ON MATCH SET center.isCenter = true. "
+            "Match only on name and graphId so the same center is reused in later chunks. "
+            "Connect all nodes in this chunk to center."
+        )
+
+    # Format the prompt template with graph_id, schema_summary, text, and center instruction
     prompt = prompt_template.format(
-        graph_id=graph_id, schema_summary=schema_summary, text=text
+        graph_id=graph_id,
+        schema_summary=schema_summary,
+        text=text,
+        center_instruction=center_instruction,
     )
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o",
+            model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -620,7 +837,7 @@ def chat_generate_conversation_response(user_prompt: str, graph_id: str) -> str:
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",  # Using gpt-4o-mini for higher rate limits and lower cost
+            model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -632,6 +849,9 @@ def chat_generate_conversation_response(user_prompt: str, graph_id: str) -> str:
         raise  # Re-raise the exception to handle it in the API
 
 
+@deprecated(
+    "Since we are moving towards structured JSON output, this function to remove code block markers is no longer needed. The new approach avoids raw Cypher output and directly generates structured data."
+)
 def remove_code_block_markers(text: str, language: str = "cypher") -> str:
     """
     Remove code block markers from the input text if they exist.
@@ -692,7 +912,7 @@ def showGraph(graph_id: str) -> Dict[str, List[Dict]]:
         nodes_result = session.run(
             """
             MATCH (n) 
-            WHERE n.graphId = $graph_id 
+            WHERE n.graphId = $graph_id AND NOT n:GraphMetadata
             RETURN n, elementId(n) as id
         """,
             {"graph_id": graph_id},
@@ -721,6 +941,7 @@ def showGraph(graph_id: str) -> Dict[str, List[Dict]]:
             """
             MATCH (source)-[r]->(target)
             WHERE source.graphId = $graph_id AND target.graphId = $graph_id
+              AND NOT source:GraphMetadata AND NOT target:GraphMetadata
             RETURN elementId(source) as source_id, elementId(target) as target_id, 
                    type(r) as type, properties(r) as properties
         """,
@@ -757,7 +978,7 @@ def get_driver() -> GraphDatabase.driver:
         GraphDatabase.driver: A new Neo4j driver instance connected to the database.
     """
 
-    load_dotenv(".env")  # Reload environment variables
+    load_dotenv(ENV_PATH)  # Reload environment variables
     return GraphDatabase.driver(
         os.environ["NEO4J_URI"],
         auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"]),
@@ -802,7 +1023,7 @@ async def verify_user_answer(
 
     try:
         completion = await async_client.chat.completions.create(
-            model="gpt-4o",
+            model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
         )
@@ -1494,7 +1715,11 @@ def generate_langchain_questions(
     driver = get_driver()
     try:
         with driver.session() as session:
-            llm = ChatOpenAI(temperature=0.7, model="gpt-4o")
+            llm = ChatOpenAI(
+                temperature=0.7,
+                model="gpt-4o-mini",
+                api_key=os.getenv("OPENAI_API_KEY"),
+            )
             used_topics = set()
             questions = []
             attempts = 0

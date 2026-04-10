@@ -5,30 +5,32 @@ import shutil
 import threading
 import uuid
 from typing import Optional
-from typing_extensions import deprecated
 
 from fastapi import FastAPI, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from pydantic import BaseModel
-
 from helpers import (
     chat_generate_conversation_response,
     chat_generate_json,
+    classify_document_subject,
+    ensure_center_based_structure,
+    ensure_unique_named_nodes,
+    extract_center_name_from_chunk,
     generate_langchain_questions,
     generate_questions,
     generate_questions_with_answers,
     get_driver,
     get_user_progress,
     showGraph,
+    store_graph_metadata,
     update_confidence_score,
     verify_user_answer,
-    classify_document_subject,
-    store_graph_metadata,
 )
+from langchain.text_splitter import RecursiveCharacterTextSplitter
 from Neo4jHandler import Neo4jHandler
 from pdfparser import PDFParser
+from pydantic import BaseModel
+from typing_extensions import deprecated
 
 # Load logger
 logger = logging.getLogger(__name__)
@@ -193,6 +195,7 @@ async def process_pdf(
                         global_schema["nodes"].update(schema_record["allLabels"])
                         global_schema["relationships"].update(schema_record["relTypes"])
                         logger.info(f"Retrieved existing schema: {global_schema}")
+                        # TODO: This schema is no longer being used in the prompt since we switched to structured JSON output, but we can enhance the prompt later by providing a summary of the existing schema to help the model generate compatible updates.
             except Exception as e:
                 logger.error(f"Error checking existing graph: {str(e)}")
                 raise ValueError(f"Error checking existing graph: {str(e)}")
@@ -267,6 +270,13 @@ async def process_pdf(
         total_chunks = len(chunks)
         logger.info(f"Split text into {len(chunks)} chunks")
 
+        # Extract center name from first chunk so all chunks can MERGE the same center Topic
+        center_name = None
+        if chunks:
+            center_name = extract_center_name_from_chunk(chunks[0])
+            if center_name:
+                logger.info(f"Center name from first chunk: {center_name}")
+
         # Process chunks in batches
         CHUNKS_PER_BATCH = 15
         processed_chunks = 0
@@ -311,6 +321,49 @@ async def process_pdf(
         logger.info(
             f"Bulk upsert completed for graph {graph_id}. Processed chunks: {processed_chunks}, Failed chunks: {len(failed_chunks)}"
         )
+
+        # Post-process once after all chunks:
+        # 1) merge duplicate named nodes regardless of label
+        # 2) enforce one center and connect orphans
+        try:
+            merged_groups = ensure_unique_named_nodes(graph_id, neo4j_handler)
+            logger.info(
+                f"Merged {merged_groups} duplicate-name groups for graph {graph_id}"
+            )
+
+            ensure_center_based_structure(graph_id, neo4j_handler)
+            logger.info(f"Ensured center-based structure for graph {graph_id}")
+
+            # Lightweight verification (single query, no retry) to reduce overhead
+            with neo4j_handler.driver.session() as session:
+                verify_row = session.run(
+                    """
+                    CALL {
+                        MATCH (c:Topic)
+                        WHERE c.graphId = $gid AND c.isCenter = true
+                        RETURN count(c) AS centerCount
+                    }
+                    CALL {
+                        MATCH (c:Topic)
+                        WHERE c.graphId = $gid AND c.isCenter = true
+                        WITH c LIMIT 1
+                        MATCH (n)
+                        WHERE n.graphId = $gid AND n <> c AND NOT (c)-[*..15]-(n)
+                        RETURN count(n) AS orphanCount
+                    }
+                    RETURN centerCount, orphanCount
+                """,
+                    {"gid": graph_id},
+                ).single()
+                center_count = verify_row["centerCount"] if verify_row else 0
+                orphan_count = verify_row["orphanCount"] if verify_row else 0
+
+            if center_count != 1 or orphan_count > 0:
+                logger.warning(
+                    f"Postprocess verification: center_count={center_count}, orphan_count={orphan_count}"
+                )
+        except Exception as e:
+            logger.error(f"Error ensuring center-based structure: {str(e)}")
 
         # Clean up Neo4J
         neo4j_handler.close()
