@@ -11,8 +11,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from helpers import (
     chat_generate_conversation_response,
-    chat_generate_cypher_for_image,
     chat_generate_json,
+    chat_generate_json_for_image,
     classify_document_subject,
     ensure_center_based_structure,
     ensure_unique_named_nodes,
@@ -325,44 +325,49 @@ async def process_pdf(
 
         # TODO: LLM output sanitization and validation to ensure we don't send malformed data to Neo4j that could cause crashes. This could include checks for required fields, data types, and value ranges in the generated nodes and relationships, as well as checking for duplicate node generation.
 
-        # Single bulk write/upsert to Neo4J
-        logger.info(
-            f"Upserting {len(all_nodes)} nodes and {len(all_rels)} relationships into Neo4j"
-        )
-        neo4j_handler.bulk_upsert_graph(all_nodes, all_rels, graph_id)
         processed_chunks = len(chunks) - len(failed_chunks)
-        logger.info(
-            f"Bulk upsert completed for graph {graph_id}. Processed chunks: {processed_chunks}, Failed chunks: {len(failed_chunks)}"
-        )
 
         # --- Pass 2: Image processing ---
         if extracted_images:
             logger.info(f"Starting image processing pass: {len(extracted_images)} image(s)")
-            for img in extracted_images:
-                context_text = page_texts.get(img['page'], '')
-                try:
-                    cypher_query = chat_generate_cypher_for_image(
-                        image=img,
-                        context_text=context_text,
-                        global_schema={},
-                        graph_id=graph_id,
-                        subject=subject,
+            image_tasks = [
+                chat_generate_json_for_image(
+                    image=img,
+                    context_text=page_texts.get(img["page"], ""),
+                    graph_id=graph_id,
+                    subject=subject,
+                    center_name=center_name,
+                )
+                for img in extracted_images
+            ]
+            image_results = await asyncio.gather(*image_tasks)
+            for img, res in zip(extracted_images, image_results):
+                img_nodes = res.get("nodes", [])
+                img_rels = res.get("relationships", [])
+                if img_nodes or img_rels:
+                    all_nodes.extend(img_nodes)
+                    all_rels.extend(img_rels)
+                    images_processed += 1
+                    logger.info(
+                        f"Processed image on page {img['page']} "
+                        f"({img['width']}x{img['height']}px): "
+                        f"{len(img_nodes)} nodes, {len(img_rels)} relationships"
                     )
-                    if cypher_query and not cypher_query.strip().startswith('//'):
-                        from helpers import remove_code_block_markers
-                        cypher_query = remove_code_block_markers(cypher_query)
-                        neo4j_handler.execute_cypher(cypher_query)
-                        images_processed += 1
-                        logger.info(
-                            f"Processed image on page {img['page']} "
-                            f"({img['width']}x{img['height']}px)"
-                        )
-                except Exception as e:
-                    logger.error(f"Error processing image on page {img['page']}: {e}")
-                    failed_images.append({'page': img['page'], 'error': str(e)})
-                    continue
+                else:
+                    logger.info(f"No educational content in image on page {img['page']}")
         else:
             logger.info("No images found in PDF, skipping image processing pass")
+
+        # Single bulk write/upsert to Neo4j (after both text and image results)
+        logger.info(
+            f"Upserting {len(all_nodes)} nodes and {len(all_rels)} relationships into Neo4j"
+        )
+        neo4j_handler.bulk_upsert_graph(all_nodes, all_rels, graph_id)
+        logger.info(
+            f"Bulk upsert completed for graph {graph_id}. "
+            f"Processed chunks: {processed_chunks}, Failed chunks: {len(failed_chunks)}, "
+            f"Images processed: {images_processed}, Failed images: {len(failed_images)}"
+        )
 
         # Post-process once after all chunks:
         # 1) merge duplicate named nodes regardless of label
