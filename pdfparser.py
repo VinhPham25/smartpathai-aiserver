@@ -251,15 +251,15 @@ class PDFParser:
                 self.pdf = pdf
                 all_text = []
                 all_tables = []
+                # Check only the first page for handwritten content to save LLM calls
+                first_page = pdf.pages[0] if pdf.pages else None
+                if first_page and self.is_handwritten(first_page):
+                    logger.info(
+                        "Handwritten content detected on first page – switching to Document AI OCR for the entire PDF."
+                    )
+                    return self._extract_with_document_ai()
 
                 for page in pdf.pages:
-                    # Check for handwritten content
-                    if self.is_handwritten(page):
-                        logger.info(
-                            "Handwritten content detected on page %d – switching to Document AI OCR.",
-                            page.page_number,
-                        )
-                        return self._extract_with_document_ai()
 
                     # Get page dimensions
                     height = page.height
