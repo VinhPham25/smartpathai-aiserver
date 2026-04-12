@@ -411,6 +411,116 @@ def extract_center_name_from_chunk(first_chunk: str) -> Optional[str]:
         return None
 
 
+async def semantic_deduplicate_nodes(
+    nodes: List[Dict], rels: List[Dict]
+) -> Tuple[List[Dict], List[Dict]]:
+    """
+    Use GPT to identify and merge semantically duplicate nodes before upserting to Neo4j.
+
+    Batches run in parallel, so each batch generates nodes independently. This pass
+    runs after all batches complete and canonicalizes near-duplicate names (e.g.
+    "Newton's Laws" / "Newton's Laws of Motion") before anything hits Neo4j.
+
+    Both vertex (node) and edge (relationship) information are included in the prompt.
+    Shared neighbors and relationship types are strong structural evidence that two
+    differently-named nodes refer to the same concept — e.g. if both "Newton's Laws"
+    and "Newton's Laws of Motion" have a HAS_PART edge to "First Law of Motion", that
+    corroborates what name similarity alone suggests.
+    """
+    if not nodes:
+        return nodes, rels
+
+    names = list({n["name"] for n in nodes if n.get("name")})
+    if len(names) < 2:
+        return nodes, rels
+
+    # Build a compact adjacency summary: for each node name, list its (rel_type, neighbor) pairs
+    adjacency: Dict[str, List[str]] = {name: [] for name in names}
+    for rel in rels:
+        source = rel.get("source", "")
+        target = rel.get("target", "")
+        rel_type = rel.get("type", "RELATED_TO")
+        if source in adjacency:
+            adjacency[source].append(f"-[{rel_type}]-> {target}")
+        if target in adjacency:
+            adjacency[target].append(f"<-[{rel_type}]- {source}")
+
+    vertex_lines = "\n".join(
+        f'  "{name}": [{", ".join(edges[:5])}]'  # cap at 5 edges per node to limit prompt size
+        for name, edges in adjacency.items()
+    )
+
+    prompt = f"""You are deduplicating concept nodes extracted from an academic document.
+Below are the graph's vertices (nodes) and their edges (relationships to neighbors).
+Some vertices may refer to the same concept with slightly different phrasing
+(e.g. "Newton's Laws" and "Newton's Laws of Motion", or "DNA" and "Deoxyribonucleic Acid").
+
+Use BOTH the vertex names AND the shared edges as evidence: if two nodes have similar names
+AND share the same neighbors or relationship types, that is strong evidence they are duplicates.
+
+Identify groups of vertices that refer to the same concept. For each group, choose one canonical
+name (prefer the shorter, more general, or more commonly used form).
+
+Return ONLY a JSON object mapping each alias to its canonical name.
+Omit vertices that have no duplicate — only include names that need to be merged.
+If there are no duplicates, return {{}}.
+
+Vertices and edges:
+{{
+{vertex_lines}
+}}
+"""
+
+    try:
+        response = await async_client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_object"},
+        )
+        mapping: Dict[str, str] = json.loads(response.choices[0].message.content)
+        logger.info(f"Semantic deduplication: merging {len(mapping)} aliases")
+
+        if not mapping:
+            return nodes, rels
+
+        def canonical(name: str) -> str:
+            return mapping.get(name, name)
+
+        # Keep first occurrence of each canonical name, renaming as we go
+        seen: Dict[str, bool] = {}
+        deduped_nodes = []
+        for node in nodes:
+            name = node.get("name")
+            if not name:
+                deduped_nodes.append(node)
+                continue
+            canon = canonical(name)
+            if canon not in seen:
+                seen[canon] = True
+                deduped_nodes.append({**node, "name": canon})
+            # else: drop — already represented by the canonical node
+
+        # Rewrite relationship endpoints and drop self-loops / exact duplicates
+        seen_rels: set = set()
+        deduped_rels = []
+        for rel in rels:
+            source = canonical(rel.get("source", ""))
+            target = canonical(rel.get("target", ""))
+            if source == target:
+                continue
+            key = (source, target, rel.get("type", ""))
+            if key in seen_rels:
+                continue
+            seen_rels.add(key)
+            deduped_rels.append({**rel, "source": source, "target": target})
+
+        return deduped_nodes, deduped_rels
+
+    except Exception as e:
+        logger.error(f"Semantic deduplication failed ({e}), skipping")
+        return nodes, rels
+
+
 async def chat_generate_json(
     chunks: List[str],
     graph_id: str,
@@ -1719,6 +1829,7 @@ def generate_langchain_questions(
                 temperature=0.7,
                 model="gpt-4o-mini",
                 api_key=os.getenv("OPENAI_API_KEY"),
+                model_kwargs={"response_format": {"type": "json_object"}},
             )
             used_topics = set()
             questions = []
@@ -2041,13 +2152,7 @@ def generate_langchain_questions(
                 messages = prompt.format_messages(context=topic_data["context"])
                 try:
                     response = llm.invoke(messages)
-                    # Get and clean up the response text
-                    response_text = response.content.strip()
-                    if response_text.startswith("```json"):
-                        response_text = response_text[7:]
-                    if response_text.endswith("```"):
-                        response_text = response_text[:-3]
-                    response_text = response_text.strip()
+                    response_text = response.content
 
                     node_name = topic_data.get("node_name") or topic_data.get(
                         "topic_name", "Unknown"

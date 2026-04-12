@@ -16,6 +16,7 @@ from helpers import (
     ensure_center_based_structure,
     ensure_unique_named_nodes,
     extract_center_name_from_chunk,
+    semantic_deduplicate_nodes,
     generate_langchain_questions,
     generate_questions,
     generate_questions_with_answers,
@@ -311,6 +312,14 @@ async def process_pdf(
             all_rels.extend(res.get("relationships", []))
 
         # TODO: LLM output sanitization and validation to ensure we don't send malformed data to Neo4j that could cause crashes. This could include checks for required fields, data types, and value ranges in the generated nodes and relationships, as well as checking for duplicate node generation.
+
+        # Semantic deduplication: batches run in parallel so each generates nodes
+        # independently. This single LLM pass canonicalizes near-duplicate names
+        # (e.g. "Newton's Laws" / "Newton's Laws of Motion") before anything hits Neo4j.
+        all_nodes, all_rels = await semantic_deduplicate_nodes(all_nodes, all_rels)
+        logger.info(
+            f"After semantic deduplication: {len(all_nodes)} nodes, {len(all_rels)} relationships"
+        )
 
         # Single bulk write/upsert to Neo4J
         logger.info(
