@@ -30,7 +30,6 @@ def sample_image_dict():
     )
     return {
         'page': 1,
-        'bbox': (72.0, 100.0, 250.0, 300.0),
         'bytes': png_1x1,
         'ext': 'png',
         'width': 200,

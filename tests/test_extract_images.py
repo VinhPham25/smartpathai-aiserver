@@ -29,7 +29,7 @@ class TestExtractImages:
     def test_image_dict_has_required_keys(self, pdf_with_images):
         parser = PDFParser(pdf_with_images)
         images = parser.extract_images()
-        required_keys = {'page', 'bbox', 'bytes', 'ext', 'width', 'height'}
+        required_keys = {'page', 'bytes', 'ext', 'width', 'height'}
         for img in images:
             assert required_keys.issubset(img.keys()), (
                 f"Image dict missing keys: {required_keys - img.keys()}"
@@ -46,12 +46,6 @@ class TestExtractImages:
         images = parser.extract_images()
         for img in images:
             assert img['page'] >= 1
-
-    def test_bbox_is_four_tuple(self, pdf_with_images):
-        parser = PDFParser(pdf_with_images)
-        images = parser.extract_images()
-        for img in images:
-            assert len(img['bbox']) == 4
 
     def test_returns_empty_list_for_pdf_without_images(self, pdf_no_images):
         parser = PDFParser(pdf_no_images)
@@ -72,28 +66,11 @@ class TestExtractImages:
         parser = PDFParser(pdf_with_images)
         images = parser.extract_images()
         # Each image should appear at most once (xref deduplication)
-        # We check by verifying bbox+ext combinations are unique
         seen = set()
         for img in images:
-            key = (img['bbox'], img['ext'], img['width'], img['height'])
+            key = (img['page'], img['ext'], img['width'], img['height'])
             assert key not in seen, f"Duplicate image returned: {key}"
             seen.add(key)
-
-    def test_header_images_are_excluded(self, pdf_with_images):
-        """Images placed in the top 10% of the page should be excluded."""
-        import fitz
-        parser = PDFParser(pdf_with_images, header_height=0.1)
-        images = parser.extract_images()
-        doc = fitz.open(pdf_with_images)
-        for img in images:
-            page = doc[img['page'] - 1]
-            header_boundary = page.rect.height * 0.1
-            y0 = img['bbox'][1]
-            assert y0 >= header_boundary, (
-                f"Image on page {img['page']} is inside the header zone (y0={y0:.1f}, "
-                f"boundary={header_boundary:.1f})"
-            )
-        doc.close()
 
     def test_extract_content_includes_images_key(self, pdf_with_images):
         parser = PDFParser(pdf_with_images)

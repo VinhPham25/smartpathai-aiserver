@@ -100,7 +100,6 @@ class TestChatGenerateCypherForImage:
     def test_jpeg_uses_correct_media_type(self, mock_create, fake_global_schema):
         jpeg_img = {
             'page': 2,
-            'bbox': (0.0, 100.0, 200.0, 300.0),
             'bytes': b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9',
             'ext': 'jpeg',
             'width': 200,

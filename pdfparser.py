@@ -243,7 +243,6 @@ class PDFParser:
         Returns:
             List of dicts, each containing:
                 page   (int)   — 1-based page number
-                bbox   (tuple) — (x0, y0, x1, y1) bounding box in PDF points
                 bytes  (bytes) — raw image bytes in original encoding
                 ext    (str)   — 'png', 'jpeg', 'webp', or 'gif'
                 width  (int)   — pixel width
@@ -258,42 +257,40 @@ class PDFParser:
             return images
         try:
             for page_num, page in enumerate(doc):
-                page_height = page.rect.height
-                header_boundary = page_height * self.header_height
-                footer_boundary = page_height * (1 - self.footer_height)
-
                 for img in page.get_images(full=True):
                     xref = img[0]
                     if xref in seen_xrefs:
-                        continue  # skip repeated images (e.g. logos on every page)
-                    try:
-                        bbox = page.get_image_bbox(img)
-                    except Exception:
-                        continue
-                    if bbox.y0 < header_boundary or bbox.y1 > footer_boundary:
+                        logger.debug(f"Page {page_num + 1}: skipping duplicate image (xref={xref})")
                         continue
                     try:
                         base_image = doc.extract_image(xref)
                     except Exception:
+                        logger.debug(f"Page {page_num + 1}: skipping unextractable image (xref={xref})")
                         continue
                     w = base_image.get('width', 0)
                     h = base_image.get('height', 0)
                     if w < min_width or h < min_height:
+                        logger.debug(
+                            f"Page {page_num + 1}: skipping small image ({w}x{h}px, "
+                            f"minimum {min_width}x{min_height}px)"
+                        )
                         continue
                     ext = base_image.get('ext', 'png')
                     if ext not in ('png', 'jpeg', 'webp', 'gif'):
+                        logger.debug(
+                            f"Page {page_num + 1}: skipping unsupported format '{ext}' (xref={xref})"
+                        )
                         continue
                     raw_bytes = base_image['image']
                     if len(raw_bytes) > 10 * 1024 * 1024:
                         logger.warning(
-                            f"Skipping oversized image on page {page_num + 1} "
-                            f"({len(raw_bytes) // 1024}KB)"
+                            f"Page {page_num + 1}: skipping oversized image "
+                            f"({len(raw_bytes) // 1024}KB, xref={xref})"
                         )
                         continue
                     seen_xrefs.add(xref)
                     images.append({
                         'page': page_num + 1,
-                        'bbox': (bbox.x0, bbox.y0, bbox.x1, bbox.y1),
                         'bytes': raw_bytes,
                         'ext': ext,
                         'width': w,
