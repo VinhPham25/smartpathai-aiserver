@@ -89,6 +89,11 @@ def _increment_cancel_generation() -> int:
         _cancel_generation += 1
         return _cancel_generation
 
+@app.get("/debug-key")
+def debug_key():
+    key = os.environ.get("OPENAI_API_KEY", "NOT FOUND")
+    return {"key_prefix": key[:10] if key else "NOT FOUND"}
+
 @app.post("/process-pdf")
 async def process_pdf(
     file: UploadFile,

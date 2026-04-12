@@ -41,8 +41,8 @@ class PDFParser:
 
     def _page_is_handwritten(self, page) -> bool:
         """
-        Check if a page contains handwritten content by sampling text
-        and asking a lightweight LLM to classify it.
+        Check if a page contains handwritten content that would require OCR
+        This is a basic implementation that can be enhanced based on specific needs
 
         Args:
             page: PDF page object
@@ -62,82 +62,13 @@ class PDFParser:
         # Convert to grayscale and analyze pixel distribution
         gray_image = image.convert("L")
         pixels = np.array(gray_image)
-        # Try to extract a small text sample from the page
-        sample_text = page.extract_text()
 
-        # If pdfplumber extracts clean text, the page is almost certainly
-        # digitally typeset — no need for an LLM call at all
-        if sample_text:
-            sample_text = sample_text.strip()
-            word_count = len(sample_text.split())
-            if word_count >= 10:
-                return False  # Clean digital text found, definitely not handwritten
+        # Calculate standard deviation of pixel values
+        # Handwritten content typically has higher variance in pixel values
+        std_dev = np.std(pixels)
 
-        # No text extracted or very little — could be handwritten, scanned, or
-        # a purely visual page. Sample ~25 words via OCR for the LLM to evaluate.
-        try:
-            img = page.to_image(resolution=150)
-            img_bytes = io.BytesIO()
-            img.save(img_bytes, format='PNG')
-            img_bytes.seek(0)
-            pil_image = Image.open(img_bytes)
-            ocr_text = pytesseract.image_to_string(pil_image, config='--psm 6')
-        except Exception as e:
-            logger.warning("OCR failed during handwriting check: %s", e)
-            return False  # Assume digital if OCR fails
-
-        words = ocr_text.strip().split()
-        if not words:
-            logger.info("Page %d: no OCR text found, skipping handwriting check.", page.page_number)
-            return False
-
-        # Take up to 30 words for the LLM sample
-        sample = ' '.join(words[:30])
-
-        return self._llm_classify_handwritten(sample, page.page_number)
-
-
-    def _llm_classify_handwritten(self, text_sample: str, page_number: int) -> bool:
-        """
-        Ask a cheap LLM to classify whether a short OCR'd text sample
-        looks like it came from handwritten content vs. a printed/typed page.
-
-        Args:
-            text_sample: Up to ~30 OCR'd words from the page
-            page_number: For logging
-
-        Returns:
-            bool: True if the LLM thinks the text is handwritten
-        """
-        client = openai.OpenAI()  # Uses OPENAI_API_KEY from env
-
-        prompt = (
-            "You are classifying OCR output. The following text was extracted from a PDF page via OCR.\n\n"
-            f'OCR sample: "{text_sample}"\n\n'
-            "Does this text look like it came from handwritten content? "
-            "Signs of handwriting include irregular spacing, misspellings, run-together words, "
-            "missing letters, unusual punctuation, or garbled output typical of OCR on cursive/print handwriting. "
-            "Signs of typed/printed text include clean words, consistent spacing, and standard punctuation.\n\n"
-            "You must reply with exactly one word, either YES or NO, nothing else."
-        )
-
-        try:
-            response = client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[{"role": "user", "content": prompt}],
-                max_completion_tokens=5,
-            )
-            answer = response.choices[0].message.content.strip().upper()
-            is_hw = "YES" in answer
-            logger.info(
-                "Page %d handwriting check — sample: %r → LLM said: %s",
-                page_number, text_sample[:60], answer
-            )
-            return is_hw
-
-        except Exception as e:
-            logger.warning("LLM handwriting classification failed: %s — defaulting to False", e)
-            return False
+        # This threshold can be adjusted based on your specific needs
+        return std_dev > 75  # Arbitrary threshold, adjust based on testing
 
     # ------------------------------------------------------------------
     # Document AI helpers (handwritten OCR path)
@@ -421,58 +352,6 @@ class PDFParser:
                         self.footer_height,
                     ): index
                     for index in range(page_count)
-            with pdfplumber.open(self.pdf_path) as pdf:
-                self.pdf = pdf
-                all_text = []
-                all_tables = []
-                # Check only the first page for handwritten content to save LLM calls
-                first_page = pdf.pages[0] if pdf.pages else None
-                if first_page and self.is_handwritten(first_page):
-                    logger.info(
-                        "Handwritten content detected on first page – switching to Document AI OCR for the entire PDF."
-                    )
-                    return self._extract_with_document_ai()
-
-                for page in pdf.pages:
-
-                    # Get page dimensions
-                    height = page.height
-                    header_boundary = height * self.header_height
-                    footer_boundary = height * (1 - self.footer_height)
-
-                    # Extract content from the middle section of the page
-                    middle_section = {
-                        'top': header_boundary,
-                        'bottom': footer_boundary,
-                        'left': 0,
-                        'right': page.width
-                    }
-
-                    # Extract tables first
-                    tables = page.within_bbox(
-                        (middle_section['left'], middle_section['top'],
-                         middle_section['right'], middle_section['bottom'])
-                    ).extract_tables()
-
-                    if tables:
-                        for table in tables:
-                            # Convert table to pandas DataFrame and clean it
-                            df = pd.DataFrame(table[1:], columns=table[0])
-                            df = df.replace('', pd.NA).dropna(how='all')
-                            all_tables.append(df)
-
-                    # Extract text excluding table areas
-                    text = page.within_bbox(
-                        (middle_section['left'], middle_section['top'],
-                         middle_section['right'], middle_section['bottom'])
-                    ).extract_text()
-
-                    if text.strip():
-                        all_text.append(text.strip())
-
-                return {
-                    'text': all_text,
-                    'tables': all_tables
                 }
                 for future in as_completed(futures):
                     index = futures[future]
