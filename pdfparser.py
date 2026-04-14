@@ -1,3 +1,4 @@
+import fitz  # PyMuPDF
 import io
 import logging
 import os
@@ -171,7 +172,7 @@ class PDFParser:
             len(all_text),
             self.pdf_path,
         )
-        return {"text": all_text, "tables": []}
+        return {"text": all_text, "tables": [], "images": []}
 
     # ------------------------------------------------------------------
     # PDF extraction helpers (non-handwritten path)
@@ -228,6 +229,79 @@ class PDFParser:
     # ------------------------------------------------------------------
     # Public extraction API
     # ------------------------------------------------------------------
+
+    def extract_images(self, min_width: int = 100, min_height: int = 100) -> List[Dict]:
+        """
+        Extract embedded images from the PDF using PyMuPDF.
+        Respects the same header/footer exclusion zones as extract_content().
+
+        Args:
+            min_width:  Minimum image width in pixels. Images smaller than this
+                        are assumed decorative and skipped. Default: 100.
+            min_height: Minimum image height in pixels. Default: 100.
+
+        Returns:
+            List of dicts, each containing:
+                page   (int)   — 1-based page number
+                bytes  (bytes) — raw image bytes in original encoding
+                ext    (str)   — 'png', 'jpeg', 'webp', or 'gif'
+                width  (int)   — pixel width
+                height (int)   — pixel height
+        """
+        images: List[Dict] = []
+        seen_xrefs: set = set()
+        try:
+            doc = fitz.open(self.pdf_path)
+        except Exception as e:
+            logger.error(f"PyMuPDF could not open PDF for image extraction: {e}")
+            return images
+        try:
+            for page_num, page in enumerate(doc):
+                for img in page.get_images(full=True):
+                    xref = img[0]
+                    if xref in seen_xrefs:
+                        logger.debug(f"Page {page_num + 1}: skipping duplicate image (xref={xref})")
+                        continue
+                    try:
+                        base_image = doc.extract_image(xref)
+                    except Exception:
+                        logger.debug(f"Page {page_num + 1}: skipping unextractable image (xref={xref})")
+                        continue
+                    w = base_image.get('width', 0)
+                    h = base_image.get('height', 0)
+                    if w < min_width or h < min_height:
+                        logger.debug(
+                            f"Page {page_num + 1}: skipping small image ({w}x{h}px, "
+                            f"minimum {min_width}x{min_height}px)"
+                        )
+                        continue
+                    ext = base_image.get('ext', 'png')
+                    if ext not in ('png', 'jpeg', 'webp', 'gif'):
+                        logger.debug(
+                            f"Page {page_num + 1}: skipping unsupported format '{ext}' (xref={xref})"
+                        )
+                        continue
+                    raw_bytes = base_image['image']
+                    if len(raw_bytes) > 10 * 1024 * 1024:
+                        logger.warning(
+                            f"Page {page_num + 1}: skipping oversized image "
+                            f"({len(raw_bytes) // 1024}KB, xref={xref})"
+                        )
+                        continue
+                    seen_xrefs.add(xref)
+                    images.append({
+                        'page': page_num + 1,
+                        'bytes': raw_bytes,
+                        'ext': ext,
+                        'width': w,
+                        'height': h,
+                    })
+            logger.info(
+                f"Image extraction complete: {len(images)} usable image(s) from {self.pdf_path}"
+            )
+        finally:
+            doc.close()
+        return images
 
     def extract_content(self) -> Dict[str, Union[List[str], List[pd.DataFrame]]]:
         """
@@ -295,7 +369,8 @@ class PDFParser:
                     all_text.append(text)
                 all_tables.extend(tables)
 
-            self._cache = {"text": all_text, "tables": all_tables}
+            all_images = self.extract_images()
+            self._cache = {"text": all_text, "tables": all_tables, "images": all_images}
             return self._cache
 
         except Exception as e:

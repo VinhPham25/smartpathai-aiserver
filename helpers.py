@@ -1,3 +1,4 @@
+import base64
 import json
 import logging
 import os
@@ -589,6 +590,129 @@ async def chat_generate_json(
         return {"nodes": [], "relationships": []}
 
 
+async def chat_generate_json_for_image(
+    image: Dict,
+    context_text: str,
+    graph_id: str,
+    subject: str,
+    center_name: Optional[str] = None,
+) -> Dict[str, List[Dict]]:
+    """
+    Generate structured JSON output from an embedded PDF image using GPT-4o vision.
+
+    Sends the image as a base64 data-URI alongside nearby page text.
+    Returns the same {"nodes": [...], "relationships": [...]} format as
+    chat_generate_json() so results can be merged before a single bulk upsert.
+
+    Args:
+        image:        Dict from PDFParser.extract_images() — must have keys
+                      'bytes' (bytes), 'ext' (str), 'page' (int).
+        context_text: Page text near the image (used for spatial context).
+        graph_id:     Target graph ID; tagged on every generated node.
+        subject:      Subject type ('math', 'science', etc.) or 'default'.
+        center_name:  The name of the center topic to reuse.
+
+    Returns:
+        Dict with 'nodes' and 'relationships' lists.
+    """
+
+    # 1. Load the image prompt template
+    prompt_dir = os.path.join(os.path.dirname(__file__), "generate_cypher_prompts")
+    image_prompt_path = os.path.join(prompt_dir, "imagePrompt.txt")
+    try:
+        with open(image_prompt_path, "r", encoding="utf-8") as f:
+            instructions = f.read().replace("{graph_id}", graph_id)
+    except FileNotFoundError:
+        raise ValueError(f"imagePrompt.txt not found at {image_prompt_path}")
+
+    # 2. Build center instruction (same pattern as chat_generate_json)
+    if center_name:
+        center_instruction = (
+            f"The center Topic is already defined. Use exactly this so the SAME node is reused: "
+            f'MERGE (center:Topic {{name: "{center_name.strip()}", graphId: "{graph_id}"}}) '
+            "ON CREATE SET center.topicID = apoc.create.uuid(), center.confidence = 0.5, center.isCenter = true "
+            "ON MATCH SET center.isCenter = true. "
+            "Then connect every new node in this chunk to center (directly or via nodes already linked to center)."
+        )
+    else:
+        center_instruction = (
+            "Define the single center Topic from the image context (e.g. chapter or document title). "
+            f'Use MERGE (center:Topic {{name: <your choice>, graphId: "{graph_id}"}}) '
+            "ON CREATE SET center.topicID = apoc.create.uuid(), center.confidence = 0.5, center.isCenter = true "
+            "ON MATCH SET center.isCenter = true. "
+            "Match only on name and graphId so the same center is reused in later chunks. "
+            "Connect all nodes in this chunk to center."
+        )
+
+    instructions = instructions.replace("center_instruction", center_instruction)
+
+    # 3. Build the full prompt with JSON override instructions
+    truncated_context = context_text[:800] if context_text else ""
+
+    full_prompt = f"""
+        {instructions}
+
+        ---
+        STRICT JSON OUTPUT INSTRUCTIONS:
+        1. Ignore the instruction to "Output only raw Cypher". Output ONLY a JSON object.
+        2. EVERY node must have a 'name' property.
+        3. Ensure 'label' matches types (e.g., Topic, Event, Formula).
+        4. Include 'properties' as a flat dictionary.
+
+        JSON Structure:
+        {{
+        "nodes": [
+            {{ "label": "Topic", "name": "...", "properties": {{ "confidence": 0.5, "description": "..." }} }}
+        ],
+        "relationships": [
+            {{ "source": "Name A", "target": "Name B", "type": "CONNECTED_TO" }}
+        ]
+        }}
+
+        Nearby page text for context:
+        {truncated_context}
+        """
+
+    # 4. Encode the image as a base64 data-URI
+    b64 = base64.b64encode(image["bytes"]).decode("utf-8")
+    ext = image.get("ext", "png")
+    media_type = f"image/{ext}"
+
+    # 5. Send multimodal request to GPT-4o (vision-capable model)
+    response = await async_client.chat.completions.create(
+        model="gpt-4o",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": full_prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{media_type};base64,{b64}"},
+                    },
+                ],
+            }
+        ],
+        response_format={"type": "json_object"},
+        max_tokens=2000,
+    )
+
+    try:
+        json_output = response.choices[0].message.content.strip()
+        data = json.loads(json_output)
+        logger.info(
+            f"Image page {image['page']}: Successfully received JSON with "
+            f"{len(data.get('nodes', []))} nodes and {len(data.get('relationships', []))} relationships."
+        )
+        return data
+    except json.JSONDecodeError as e:
+        logger.error(
+            f"Image page {image['page']}: Failed to parse JSON output: {str(e)}"
+        )
+        logger.debug(f"Image page {image['page']}: Raw GPT output: {json_output}")
+        return {"nodes": [], "relationships": []}
+
+
 @deprecated(
     "This function is being replaced by chat_generate_json which provides structured JSON output instead of raw Cypher."
 )
@@ -690,6 +814,83 @@ def chat_generate_cypher(
     except Exception as e:
         logger.error(f"Error generating Cypher query: {str(e)}")
         raise  # Re-raise the exception to handle it in the API
+
+
+@deprecated(
+    "This function is being replaced by chat_generate_json_for_image which provides structured JSON output instead of raw Cypher."
+)
+def chat_generate_cypher_for_image(
+    image: Dict,
+    context_text: str,
+    global_schema: Dict,
+    graph_id: str,
+    subject: Optional[str] = 'default',
+) -> Optional[str]:
+    """
+    Generate a Cypher query from an embedded PDF image using GPT-4o vision.
+
+    Sends the image as a base64 data-URI alongside nearby page text and the
+    current graph schema. Returns a raw Cypher string (may have code fence
+    markers — caller should pass through remove_code_block_markers()).
+
+    Args:
+        image:        Dict from PDFParser.extract_images() — must have keys
+                      'bytes' (bytes), 'ext' (str), 'page' (int).
+        context_text: Page text near the image (used for spatial context).
+        global_schema: Live graph schema dict with 'nodes' and 'relationships' sets.
+        graph_id:     Target graph ID; tagged on every generated node.
+        subject:      Subject type ('math', 'science', etc.) or 'default'.
+    """
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+    openai.api_key = api_key
+
+    b64 = base64.b64encode(image['bytes']).decode('utf-8')
+    ext = image.get('ext', 'png')
+    media_type = f"image/{ext}"
+
+    prompt_dir = os.path.join(os.path.dirname(__file__), 'generate_cypher_prompts')
+    image_prompt_path = os.path.join(prompt_dir, 'imagePrompt.txt')
+    try:
+        with open(image_prompt_path, 'r', encoding='utf-8') as f:
+            system_prompt = f.read().format(graph_id=graph_id)
+    except FileNotFoundError:
+        raise ValueError(f"imagePrompt.txt not found at {image_prompt_path}")
+
+    schema_summary = get_schema_summary(global_schema)
+    user_text = (
+        f"Image from page {image['page']}.\n"
+        f"Nearby text context:\n{context_text[:800]}\n\n"
+        f"Current graph schema:\n{schema_summary}\n\n"
+        "Extract all entities, relationships, and facts visible in this image. "
+        f"Return ONLY Cypher MERGE statements. "
+        f"Tag every node and relationship with graphId: \"{graph_id}\"."
+    )
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": user_text},
+                {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{b64}"}},
+            ],
+        },
+    ]
+
+    try:
+        response = openai.chat.completions.create(
+            model="gpt-4o",
+            messages=messages,
+            max_tokens=2000,
+        )
+        cypher_query = response.choices[0].message.content.strip()
+        update_schema(cypher_query, global_schema)
+        return cypher_query
+    except Exception as e:
+        logger.error(f"Error generating Cypher from image on page {image['page']}: {e}")
+        raise
 
 
 def get_relevant_graph_context(

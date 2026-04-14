@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from helpers import (
     chat_generate_conversation_response,
     chat_generate_json,
+    chat_generate_json_for_image,
     classify_document_subject,
     ensure_center_based_structure,
     ensure_unique_named_nodes,
@@ -235,10 +236,15 @@ async def process_pdf(
             logger.info("File saved successfully")
 
             parser = PDFParser(file_path)
-            # Parallelize page extraction to speed up processing of large PDFs. The PDFParser handles this internally with a ThreadPoolExecutor, so we just call the main method here.
-            # Use the event loop's run_in_executor to run the blocking PDF parsing in a separate thread, preventing it from blocking the async event loop.
-            text_content = await loop.run_in_executor(None, parser.get_formatted_text)
-            logger.info("PDF parsed successfully")
+            # Run blocking PDF parsing in a thread to avoid blocking the async event loop.
+            pdf_content = await loop.run_in_executor(None, parser.extract_content)
+            text_content = '\n\n'.join(pdf_content['text'])
+            extracted_images = pdf_content.get('images', [])
+            page_texts = {i + 1: t for i, t in enumerate(pdf_content['text'])}
+            logger.info(
+                f"PDF parsed successfully: {len(pdf_content['text'])} page(s), "
+                f"{len(extracted_images)} image(s)"
+            )
         except Exception as e:
             logger.error(f"Error parsing PDF: {str(e)}")
             raise ValueError(f"Error parsing PDF: {str(e)}")
@@ -288,6 +294,9 @@ async def process_pdf(
         processed_chunks = 0
         failed_chunks = []  # TODO: Implement error handling in chat_generate_json to populate this list with any chunks that fail processing
 
+        images_processed = 0
+        failed_images = []
+
         # Build batches
         logger.info(f"Building batches with up to {CHUNKS_PER_BATCH} chunks each")
         batches = [
@@ -318,14 +327,48 @@ async def process_pdf(
 
         # TODO: LLM output sanitization and validation to ensure we don't send malformed data to Neo4j that could cause crashes. This could include checks for required fields, data types, and value ranges in the generated nodes and relationships, as well as checking for duplicate node generation.
 
-        # Single bulk write/upsert to Neo4J
+        processed_chunks = len(chunks) - len(failed_chunks)
+
+        # --- Pass 2: Image processing ---
+        if extracted_images:
+            logger.info(f"Starting image processing pass: {len(extracted_images)} image(s)")
+            image_tasks = [
+                chat_generate_json_for_image(
+                    image=img,
+                    context_text=page_texts.get(img["page"], ""),
+                    graph_id=graph_id,
+                    subject=subject,
+                    center_name=center_name,
+                )
+                for img in extracted_images
+            ]
+            image_results = await asyncio.gather(*image_tasks)
+            for img, res in zip(extracted_images, image_results):
+                img_nodes = res.get("nodes", [])
+                img_rels = res.get("relationships", [])
+                if img_nodes or img_rels:
+                    all_nodes.extend(img_nodes)
+                    all_rels.extend(img_rels)
+                    images_processed += 1
+                    logger.info(
+                        f"Processed image on page {img['page']} "
+                        f"({img['width']}x{img['height']}px): "
+                        f"{len(img_nodes)} nodes, {len(img_rels)} relationships"
+                    )
+                else:
+                    logger.info(f"No educational content in image on page {img['page']}")
+        else:
+            logger.info("No images found in PDF, skipping image processing pass")
+
+        # Single bulk write/upsert to Neo4j (after both text and image results)
         logger.info(
             f"Upserting {len(all_nodes)} nodes and {len(all_rels)} relationships into Neo4j"
         )
         neo4j_handler.bulk_upsert_graph(all_nodes, all_rels, graph_id)
-        processed_chunks = len(chunks) - len(failed_chunks)
         logger.info(
-            f"Bulk upsert completed for graph {graph_id}. Processed chunks: {processed_chunks}, Failed chunks: {len(failed_chunks)}"
+            f"Bulk upsert completed for graph {graph_id}. "
+            f"Processed chunks: {processed_chunks}, Failed chunks: {len(failed_chunks)}, "
+            f"Images processed: {images_processed}, Failed images: {len(failed_images)}"
         )
 
         # Post-process once after all chunks:
@@ -389,14 +432,20 @@ async def process_pdf(
         action_type = "updated" if graph_id else "created"
         response_data = {
             "status": "success",
-            "message": f"PDF processed successfully. Graph {action_type}. {processed_chunks} chunks processed.",
+            "message": (
+                f"PDF processed successfully. Graph {action_type}. "
+                f"{processed_chunks} chunks and {images_processed} image(s) processed."
+            ),
             "total_chunks": total_chunks,
             "processed_chunks": processed_chunks,
+            "total_images": len(extracted_images),
+            "images_processed": images_processed,
             "graph_id": graph_id,
         }
 
-        if failed_chunks:
+        if failed_chunks or failed_images:
             response_data["failed_chunks"] = failed_chunks
+            response_data["failed_images"] = failed_images
             response_data["status"] = "partial_success"
 
         return JSONResponse(response_data)
