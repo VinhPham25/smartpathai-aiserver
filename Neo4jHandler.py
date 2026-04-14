@@ -1,6 +1,9 @@
+import logging
 from typing import List
 
 from neo4j import GraphDatabase
+
+logger = logging.getLogger(__name__)
 
 
 class Neo4jHandler:
@@ -35,6 +38,10 @@ class Neo4jHandler:
             graph_id: A unique identifier for the graph to namespace nodes and relationships.
         """
 
+        logger.info(
+            f"Filtering and preparing {len(nodes)} nodes and {len(relationships)} relationships for Neo4j upsert."
+        )
+
         # FILTER: Remove any nodes that don't have a name or label to prevent Neo4j crashes
         valid_nodes = [n for n in nodes if n.get("name") and n.get("label")]
 
@@ -56,6 +63,10 @@ class Neo4jHandler:
             for r in relationships
             if r.get("source") in valid_names and r.get("target") in valid_names
         ]
+
+        logger.info(
+            f"After filtering, {len(valid_nodes)} valid nodes and {len(valid_rels)} valid relationships will be upserted into Neo4j."
+        )
 
         with self.driver.session() as session:
             # Batch Create Nodes
