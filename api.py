@@ -88,10 +88,12 @@ def _increment_cancel_generation() -> int:
         _cancel_generation += 1
         return _cancel_generation
 
+
 @app.get("/debug-key")
 def debug_key():
     key = os.environ.get("OPENAI_API_KEY", "NOT FOUND")
     return {"key_prefix": key[:10] if key else "NOT FOUND"}
+
 
 @app.post("/process-pdf")
 async def process_pdf(
@@ -282,7 +284,7 @@ async def process_pdf(
                 logger.info(f"Center name from first chunk: {center_name}")
 
         # Process chunks in batches
-        CHUNKS_PER_BATCH = 15
+        CHUNKS_PER_BATCH = 1
         processed_chunks = 0
         failed_chunks = []  # TODO: Implement error handling in chat_generate_json to populate this list with any chunks that fail processing
 
@@ -298,7 +300,7 @@ async def process_pdf(
             f"Processing {len(batches)} batches with up to {CHUNKS_PER_BATCH} chunks each"
         )
         tasks = [
-            chat_generate_json(batch, graph_id, subject, num)
+            chat_generate_json(batch, global_schema, graph_id, subject, num)
             for num, batch in enumerate(batches)
         ]
         batch_results = await asyncio.gather(*tasks)
