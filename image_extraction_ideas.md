@@ -1,6 +1,9 @@
 # PDF Multimodal Extraction Pipeline
 ## Enhancing Graph RAG with Images, Tables, and Embedded Visuals
 
+> **Status (Fall 2026):** Image extraction + GPT-4o vision pass **shipped**. Tables are still extracted by pdfplumber but **not** sent into graph generation. Full-page `pdf2image` fallback is **not** implemented.
+> Current behavior: [README.md](README.md). This file is the original design discussion.
+
 ---
 
 ## Overview

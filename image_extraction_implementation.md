@@ -1,5 +1,13 @@
 # Image Extraction — Implementation Plan
 
+> **Status (Fall 2026):** The two-pass pipeline described here is **implemented**.
+> - `pdfparser.py` — `extract_images()` (PyMuPDF)
+> - `helpers.py` — `chat_generate_json_for_image()` (GPT-4o vision; JSON, not Cypher)
+> - `api.py` — Pass 2 after text chunks, then one Neo4j upsert
+>
+> Treat this file as historical design notes. Current behavior: [README.md](README.md).
+> Open questions below are resolved in code as: skip images smaller than 100×100; no image bytes in Neo4j (JSON only); Document AI path skips images; cancel flag is not checked mid-process.
+
 This document translates the ideas in `image_extraction_ideas.md` into a concrete implementation plan for this codebase.
 (this is from claude)
 

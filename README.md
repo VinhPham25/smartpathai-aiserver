@@ -1,160 +1,207 @@
-# SmartPathAI Knowledge Graph Generator
+# SmartPathAI AI server
 
-SmartPathAI is a tool that processes academic PDF documents, extracts knowledge, and creates a graph database representation that captures concepts and their relationships.
+FastAPI service that turns academic PDFs into a Neo4j knowledge graph, then supports graph RAG chat, semantic search, and quiz generation.
 
-## Project Overview
+The website lives in the sibling repo [`Smart-Path-AI`](https://github.com/gt-big-data/Smart-Path-AI). Express calls this service via `PYTHON_SERVICE_URL`. Interactive API docs: [http://localhost:8000/docs](http://localhost:8000/docs) once the server is up.
 
-This application takes academic PDFs as input, processes them using natural language processing techniques, and builds a knowledge graph in Neo4j. The system uses OpenAI's GPT-4 to analyze the text and generate Cypher queries that create nodes and relationships in the graph database.
+Two-repo laptop setup (clone, `.env`, Docker): [Smart-Path-AI/ONBOARDING.md](https://github.com/gt-big-data/Smart-Path-AI/blob/main/ONBOARDING.md) (same steps as workspace `docs/ONBOARDING.md`).
 
-### Key Features
+## What it does
 
-- PDF text extraction and processing
-- Knowledge extraction using GPT-4
-- Neo4j graph database integration
-- REST API for uploading PDFs and viewing the graph
+1. Accept a PDF (`POST /process-pdf`).
+2. Extract **text + tables** with pdfplumber (header/footer cropped).
+3. If the first page looks **handwritten / scanned**, switch the whole file to **Google Document AI OCR**.
+4. Otherwise also extract **embedded images** with PyMuPDF (`fitz`), skipping tiny/decorative ones.
+5. Classify subject (`math` / `science` / `english` / `history` / `default`) unless the caller passed `subject`.
+6. **Pass 1:** chunk text → GPT-4o-mini → JSON nodes/relationships.
+7. **Pass 2:** each image → GPT-4o vision + page text → more JSON nodes/relationships.
+8. Bulk upsert into Neo4j (APOC merge), enforce one center `Topic`, generate **embeddings**.
+
+Tables are extracted today but **not** sent into graph generation. That is a known gap, not a hidden feature.
+
+## Layout
+
+```text
+smartpathai-aiserver/
+├── api.py                 # FastAPI app + /process-pdf orchestration
+├── pdfparser.py           # pdfplumber, Document AI OCR, PyMuPDF images
+├── helpers.py             # OpenAI, JSON/Cypher, RAG chat, quizzes, embeddings
+├── Neo4jHandler.py        # Driver + APOC bulk upsert
+├── generate_cypher_prompts/
+│   ├── basePrompt.txt
+│   ├── mathPrompt.txt, sciencePrompt.txt, englishPrompt.txt, historyPrompt.txt
+│   └── imagePrompt.txt    # Vision pass
+├── tests/                 # Image extraction + vision helpers
+├── benchmarks/
+├── keys/                  # GCP service-account JSON (gitignored)
+├── uploads/               # Temp PDFs during processing (gitignored)
+├── DOCUMENT_AI_SETUP.md
+├── DEBUG.md               # Python 3.13 / pandas install
+└── docker.md
+```
+
+`image_extraction_ideas.md` and `image_extraction_implementation.md` are **design notes**. The two-pass image pipeline is already in `pdfparser.py`, `helpers.py` (`chat_generate_json_for_image`), and `api.py`. Prefer the code over those files.
 
 ## Prerequisites
 
-- Python 3.8 or higher
-- Neo4j database (local or cloud instance)
+- Python **3.11** (Docker image). 3.8 in older docs is stale. 3.13 often cannot build pinned `pandas`/`pillow` — see [DEBUG.md](DEBUG.md).
+- Neo4j (Aura or local) with the **APOC** plugin
 - OpenAI API key
-- Required Python packages (see requirements.txt)
+- Optional: Google Document AI processor + service account (handwritten PDFs)
 
-## Installation
+## Install and run
 
-1. Clone the repository:
-   ```
-   git clone <repository-url>
-   ```
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt    # or: uv pip install -r requirements.txt
+cp .env.example .env               # then fill in real values
+uvicorn api:app --reload --port 8000
+```
 
-2. Install the required Python packages:
-   ```
-   pip install -r requirements.txt
-   ```
-   If you run into a build error while installation `pandas` or `pillow`, [run the debug steps found here](DEBUG.md).
+Docker (image listens on **8080**):
 
-3. Create a `.env` file in the root directory with the following variables:
-   ```
-   OPENAI_API_KEY=your_openai_api_key
-   NEO4J_URI=your_neo4j_uri
-   NEO4J_USERNAME=your_neo4j_username
-   NEO4J_PASSWORD=your_neo4j_password
-   ```
+```bash
+docker build -t smartpathai-aiserver .
+docker run --rm -p 8000:8080 --env-file .env smartpathai-aiserver
+```
 
-   **Important Notes for Neo4j Aura:**
-   - Use `neo4j+ssc://` instead of `neo4j+s://` in your URI to avoid SSL certificate issues
-   - For Neo4j Aura, your username should be your instance ID (not "neo4j")
-   - Example for Aura:
-     ```
-     NEO4J_URI=neo4j+ssc://your-instance-id.databases.neo4j.io
-     NEO4J_USERNAME=your-instance-id
-     NEO4J_PASSWORD=your_generated_password
-     ```
+Open [http://localhost:8000/docs](http://localhost:8000/docs).
 
-   A template file named `.env.example` is provided for your convenience. You can copy it and replace the placeholder values:
-   ```
-   cp .env.example .env
-   # Then edit the .env file with your actual credentials
-   ```
+## Environment
 
-## Running the Application
+See [`.env.example`](.env.example).
 
-1. Start the FastAPI server:
-   ```
-   uvicorn api:app --reload
-   ```
+| Variable | Required | Purpose |
+|----------|----------|---------|
+| `OPENAI_API_KEY` | Yes | Graph gen, vision, chat, quizzes, embeddings |
+| `OPENAI_API_BASE_URL` | No | Override OpenAI base URL |
+| `NEO4J_URI` | Yes | Aura: `neo4j+ssc://….databases.neo4j.io` if `neo4j+s://` fails SSL |
+| `NEO4J_USERNAME` | Yes | Often the Aura instance id, not `neo4j` |
+| `NEO4J_PASSWORD` | Yes | |
+| `GCP_PROJECT_ID` | OCR only | Document AI |
+| `GCP_LOCATION` | OCR only | Usually `us` |
+| `DOCAI_PROCESSOR_ID` | OCR only | Processor id |
+| `GOOGLE_APPLICATION_CREDENTIALS` | OCR only | Path to `keys/<service-account>.json` |
 
-2. The server will be available at `http://localhost:8000`
+`LOG_LEVEL` and `BATCH_SIZE` in older examples are **not** read by the code.
 
-## API Endpoints
+Never commit `.env` or `keys/`.
 
-### Upload and Process a PDF
+## PDF pipeline (detail)
 
-**POST** `/process-pdf`
+### Text / tables (`pdfparser.py`)
 
-Upload a PDF file to be processed and stored in the knowledge graph.
+- Crop top/bottom 10% of each page (headers/footers).
+- Parallel page parse via a thread pool.
+- Tables become pandas DataFrames (logged / available, unused by `/process-pdf`).
 
-Example using curl:
+### Handwritten OCR
+
+`_page_is_handwritten()` rasterizes page 0 and checks pixel standard deviation (`> 75`). If it trips:
+
+- Entire PDF goes to Document AI (`_extract_with_document_ai`).
+- Returns text only: `tables=[]`, `images=[]` (no vision pass on this path).
+- Missing GCP env vars raise `ValueError`.
+
+Setup: [DOCUMENT_AI_SETUP.md](DOCUMENT_AI_SETUP.md).
+
+### Embedded images (PyMuPDF)
+
+`PDFParser.extract_images()`:
+
+- Dedupes by xref
+- Skips images smaller than **100×100**
+- Keeps `png` / `jpeg` / `webp` / `gif`
+- Skips images larger than **10 MB**
+
+Pass 2 sends each image as base64 to GPT-4o with nearby page text (`imagePrompt.txt`). Results merge into the same node/rel lists before one Neo4j upsert.
+
+Deprecated: `chat_generate_cypher_for_image` (raw Cypher). Production uses **JSON**: `chat_generate_json` and `chat_generate_json_for_image`.
+
+### After upsert
+
+- Merge duplicate named nodes
+- One center `:Topic {isCenter: true}`; connect orphans
+- `store_node_embeddings` with `text-embedding-3-small` (failure is logged, not fatal)
+
+Cancellation: `POST /cancel-processing` increments a generation counter. The process loop **does not** check it yet (incompatible with current batching).
+
+## Models
+
+| Job | Model |
+|-----|--------|
+| Text JSON, subject classify, RAG chat, quizzes, Node-side grading | `gpt-4o-mini` |
+| Image JSON | `gpt-4o` |
+| Node embeddings | `text-embedding-3-small` |
+
+## HTTP API
+
+`GET /` redirects to `/docs`. CORS allows `localhost:5173`, `localhost:4000`, and the Vercel frontend.
+
+| Method | Path | What |
+|--------|------|------|
+| `POST` | `/process-pdf` | Multipart `file`; query `graph_id?`, `subject?`. Returns `graph_id`, chunk/image counts |
+| `POST` | `/cancel-processing` | Bump cancel generation (not wired through the processor yet) |
+| `POST` | `/generate-conversation-response` | Graph RAG chat (`user_input`, `graph_id`) |
+| `POST` | `/chat` | Alias of the conversation endpoint |
+| `GET` | `/view-graph` | Nodes + relationships for `graph_id` |
+| `GET` | `/graph-subject` | Subject from `:GraphMetadata` |
+| `GET` | `/search-graph` | Keyword node search |
+| `GET` | `/semantic-search-graph` | Embedding cosine search (`top_k` default 10) |
+| `POST` | `/generate-embeddings` | Re-embed an existing graph |
+| `GET` | `/generate-questions` | Legacy question gen |
+| `POST` | `/questions/{graph_id}` | LangChain quiz; `length` ∈ {5,10,15}; `format` / `question_type` |
+| `GET` | `/list-graphs` | Distinct `graphId`s |
+| `DELETE` | `/delete-graph` | `DETACH DELETE` that graph |
+| `POST` | `/verify-answer` | LLM verify + Neo4j confidence (the **website** grades in Node instead) |
+| `GET` | `/debug-key` | First 10 chars of `OPENAI_API_KEY` (do not expose publicly) |
+
+### Example: process a PDF
+
 ```bash
 curl --request POST \
-  --url http://localhost:8000/process-pdf \
+  --url 'http://localhost:8000/process-pdf' \
   --header 'Content-Type: multipart/form-data' \
-  --form file=@file_name.pdf
+  --form file=@notes.pdf
 ```
 
-### View the Knowledge Graph
+### Example: view a graph
 
-**GET** `/view-graph`
-
-Retrieve the current state of the knowledge graph.
-
-Example using curl:
 ```bash
-curl http://localhost:8000/view-graph
+curl 'http://localhost:8000/view-graph?graph_id=YOUR_GRAPH_ID'
 ```
-/Users/vinhpham/Downloads/ma1554f25_Exam1A.pdf
-## Example Script
 
-For convenience, an example Python script (`example_usage.py`) is provided to demonstrate how to use the API:
+## Called from Express
 
-1. To upload and process a PDF:
-   ```
-   python example_usage.py upload path/to/your/document.pdf
-   ```
+`Smart-Path-AI/server` uses `PYTHON_SERVICE_URL` (default is the Cloud Run AI URL). Proxied:
 
-2. To view the knowledge graph:
-   ```
-   python example_usage.py view
-   ```
+- `/process-pdf`, `/cancel-processing`
+- `/view-graph`, `/search-graph`, `/semantic-search-graph`
+- `/generate-conversation-response`
+- `/questions/{graph_id}`
 
-The script will save the knowledge graph to a file named `knowledge_graph.json` for easier viewing.
+Not proxied (Python-only unless you call them yourself): `/list-graphs`, `/delete-graph`, `/generate-embeddings`, `/graph-subject`, `/debug-key`.
 
-## How It Works
+Node `/chat/*` is Mongo chat history, **not** this `/chat` alias.
 
-1. When a PDF is uploaded, the system:
-   - Extracts text from the PDF
-   - Splits the text into manageable chunks
-   - Processes each chunk using GPT-4 to generate Cypher queries
-   - Executes the Cypher queries to create nodes and relationships in Neo4j
+## Tests
 
-2. The knowledge graph can then be visualized or queried to explore the concepts and relationships extracted from the PDF.
+```bash
+# from this repo, with .venv active
+python -m pytest tests/test_extract_images.py
+```
+
+`tests/test_chat_generate_cypher_for_image.py` covers the deprecated Cypher helper.
+
+## Docker
+
+See [docker.md](docker.md). `requirements-render.txt` is a slimmer Render set and **omits** PyMuPDF / Document AI — image and OCR paths may be missing on that deploy.
 
 ## Troubleshooting
 
-- Ensure your OpenAI API key is valid and has sufficient credits
-- Check that your Neo4j database is running and accessible
-- Verify that the environment variables in your `.env` file are correctly set
-- If facing issues with PDF processing, ensure the PDF is not encrypted and contains extractable text
-
-### Common Neo4j Issues
-
-**"Unable to retrieve routing information" error:**
-- Change your URI from `neo4j+s://` to `neo4j+ssc://` to bypass SSL certificate verification
-- For Neo4j Aura, ensure your username is your instance ID, not "neo4j"
-- Check that your Neo4j Aura instance is running and not paused
-
-**Authentication errors:**
-- Verify your Neo4j credentials are correct
-- For Aura, use your instance ID as the username
-- Ensure your password hasn't expired
-
-## Example Usage
-
-1. Start the application
-2. Upload an academic PDF (like a textbook chapter)
-3. Wait for processing to complete
-4. Access the `/view-graph` endpoint to see the extracted knowledge graph
-5. Use the graph to explore relationships between concepts
-
-## Limitations
-
-- The quality of the knowledge graph depends on the clarity of the source PDF
-- Processing large PDFs may take time and consume API credits
-- Complex diagrams and mathematical notations might not be accurately captured
-
-## Future Improvements
-
-- Add authentication for API endpoints
-- Implement batch processing for multiple documents
-- Enhance the graph visualization capabilities
-- Add query functionality to explore specific concepts 
+- OpenAI key invalid or out of credit
+- Neo4j paused, wrong URI (`neo4j+s://` vs `neo4j+ssc://`), or APOC missing (`bulk_upsert_graph` fails)
+- Encrypted PDF / no extractable text (try Document AI path)
+- Handwritten PDF without GCP credentials
+- Port confusion: container **8080**, host **8000** (`-p 8000:8080`)
