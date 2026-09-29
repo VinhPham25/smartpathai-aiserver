@@ -4,9 +4,9 @@ import os
 import shutil
 import threading
 import uuid
-from typing import Optional
+from typing import List, Optional
 
-from fastapi import FastAPI, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from helpers import (
@@ -30,6 +30,7 @@ from helpers import (
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from Neo4jHandler import Neo4jHandler
 from pdfparser import PDFParser
+from practice_exam import generate_practice_exam
 from pydantic import BaseModel
 from typing_extensions import deprecated
 
@@ -1243,6 +1244,110 @@ async def verify_answer(request: VerifyAnswerRequest) -> JSONResponse:
         )
     except Exception as e:
         logger.error(f"Error verifying answer: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+async def _extract_pdf_text(file: UploadFile) -> str:
+    """Save an uploaded PDF to a temp path, extract its text, and clean up."""
+    os.makedirs("uploads", exist_ok=True)
+    file_path = os.path.join("uploads", f"{uuid.uuid4().hex}_{file.filename}")
+    try:
+        await file.seek(0)
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        parser = PDFParser(file_path)
+        loop = asyncio.get_event_loop()
+        content = await loop.run_in_executor(None, parser.extract_content)
+        return "\n\n".join(content["text"])
+    finally:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+
+
+@app.post("/practice-exam/generate")
+async def generate_practice_exam_endpoint(
+    notes: List[UploadFile] = File(..., description="One or more PDFs of class notes"),
+    practice_exam: UploadFile = File(
+        ..., description="A sample/past practice exam PDF whose format to copy"
+    ),
+) -> JSONResponse:
+    """
+    /practice-exam/generate endpoint - builds a new practice exam whose questions come from
+    the student's notes and whose structure (sections, question types, counts, points)
+    mirrors the uploaded practice exam.
+
+    Returns:
+        JSONResponse: {"status": "success", "format": ExamFormat, "exam": PracticeExam}
+        See practice_exam.py for the exact schemas.
+    """
+    for f in [*notes, practice_exam]:
+        if not (f.filename or "").lower().endswith(".pdf"):
+            raise HTTPException(status_code=400, detail=f"{f.filename} is not a PDF")
+
+    try:
+        notes_text = "\n\n".join([await _extract_pdf_text(f) for f in notes])
+        exam_text = await _extract_pdf_text(practice_exam)
+        loop = asyncio.get_event_loop()
+        result = await loop.run_in_executor(
+            None, generate_practice_exam, notes_text, exam_text
+        )
+        return JSONResponse({"status": "success", **result})
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error generating practice exam: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class PracticeExamAnswer(BaseModel):
+    question_id: str
+    type: str
+    prompt: str
+    correct_answer: str
+    user_answer: str
+    points: float = 1
+
+
+class GradePracticeExamRequest(BaseModel):
+    answers: List[PracticeExamAnswer]
+
+
+@app.post("/practice-exam/grade")
+async def grade_practice_exam(request: GradePracticeExamRequest) -> JSONResponse:
+    """
+    /practice-exam/grade endpoint - grades a submitted practice exam. mcq/tf are compared
+    directly; numeric, short_answer and long_answer are graded by the LLM. Unlike
+    /verify-answer, this does NOT touch knowledge-graph confidence scores.
+
+    Returns:
+        JSONResponse: {"status": "success", "score": float, "total": float,
+                       "results": [{"question_id", "isCorrect", "feedback", "points_earned"}]}
+    """
+
+    async def grade_one(a: PracticeExamAnswer) -> dict:
+        if not a.user_answer.strip():
+            return {"question_id": a.question_id, "isCorrect": False,
+                    "feedback": "No answer given.", "points_earned": 0}
+        if a.type in ("mcq", "tf"):
+            correct = a.user_answer.strip().lower() == a.correct_answer.strip().lower()
+            feedback = "Correct!" if correct else f"The correct answer is: {a.correct_answer}"
+        else:
+            correct, feedback, _ = await verify_user_answer(
+                a.prompt, a.user_answer, a.correct_answer
+            )
+        return {"question_id": a.question_id, "isCorrect": bool(correct),
+                "feedback": feedback, "points_earned": a.points if correct else 0}
+
+    try:
+        results = await asyncio.gather(*(grade_one(a) for a in request.answers))
+        return JSONResponse({
+            "status": "success",
+            "score": sum(r["points_earned"] for r in results),
+            "total": sum(a.points for a in request.answers),
+            "results": list(results),
+        })
+    except Exception as e:
+        logger.error(f"Error grading practice exam: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
