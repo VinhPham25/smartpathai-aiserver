@@ -1,12 +1,13 @@
 import asyncio
 import logging
+import hmac
 import os
 import shutil
 import threading
 import uuid
 from typing import List, Optional
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from helpers import (
@@ -30,7 +31,9 @@ from helpers import (
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from Neo4jHandler import Neo4jHandler
 from pdfparser import PDFParser
-from practice_exam import generate_practice_exam
+from practice_exam import (generate_practice_exam, grade_practice_exam as grade_exam_service,
+                           GradePracticeExamRequest)
+from upload_parsing import parse_uploaded_pdf
 from pydantic import BaseModel
 from typing_extensions import deprecated
 
@@ -1247,108 +1250,58 @@ async def verify_answer(request: VerifyAnswerRequest) -> JSONResponse:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-async def _extract_pdf_text(file: UploadFile) -> str:
-    """Save an uploaded PDF to a temp path, extract its text, and clean up."""
-    os.makedirs("uploads", exist_ok=True)
-    file_path = os.path.join("uploads", f"{uuid.uuid4().hex}_{file.filename}")
-    try:
-        await file.seek(0)
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-        parser = PDFParser(file_path)
-        loop = asyncio.get_event_loop()
-        content = await loop.run_in_executor(None, parser.extract_content)
-        return "\n\n".join(content["text"])
-    finally:
-        if os.path.exists(file_path):
-            os.remove(file_path)
+def require_exam_service(x_practice_exam_token: Optional[str] = Header(None)):
+    """Only the authenticated Express service should access private exam keys."""
+    expected = os.getenv("PRACTICE_EXAM_SERVICE_TOKEN")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Practice exam service token is not configured")
+    if not x_practice_exam_token or not hmac.compare_digest(x_practice_exam_token, expected):
+        raise HTTPException(status_code=401, detail="Invalid practice exam service token")
 
 
-@app.post("/practice-exam/generate")
+@app.post("/practice-exam/generate", dependencies=[Depends(require_exam_service)])
 async def generate_practice_exam_endpoint(
-    notes: List[UploadFile] = File(..., description="One or more PDFs of class notes"),
-    practice_exam: UploadFile = File(
-        ..., description="A sample/past practice exam PDF whose format to copy"
-    ),
+    graph_id: str = Form(..., min_length=1),
+    practice_exam: UploadFile = File(...),
 ) -> JSONResponse:
-    """
-    /practice-exam/generate endpoint - builds a new practice exam whose questions come from
-    the student's notes and whose structure (sections, question types, counts, points)
-    mirrors the uploaded practice exam.
+    """Generate an ordered parallel exam from an existing graph and a sample PDF.
 
-    Returns:
-        JSONResponse: {"status": "success", "format": ExamFormat, "exam": PracticeExam}
-        See practice_exam.py for the exact schemas.
+    Express authenticates the caller, resolves the owned chat graph, and persists
+    the private result. No notes uploads or knowledge-graph writes occur here.
     """
-    for f in [*notes, practice_exam]:
-        if not (f.filename or "").lower().endswith(".pdf"):
-            raise HTTPException(status_code=400, detail=f"{f.filename} is not a PDF")
-
+    if not (practice_exam.filename or "").lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Sample exam must be a PDF")
+    if practice_exam.size is not None and practice_exam.size > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Sample PDF must be at most 10 MB")
     try:
-        notes_text = "\n\n".join([await _extract_pdf_text(f) for f in notes])
-        exam_text = await _extract_pdf_text(practice_exam)
-        loop = asyncio.get_event_loop()
+        content = await parse_uploaded_pdf(practice_exam)
+        loop = asyncio.get_running_loop()
+        graph = await loop.run_in_executor(None, showGraph, graph_id)
+        if not graph.get("nodes"):
+            raise HTTPException(status_code=404, detail="Study graph not found")
         result = await loop.run_in_executor(
-            None, generate_practice_exam, notes_text, exam_text
+            None, generate_practice_exam, graph, "\n\n".join(content["text"])
         )
         return JSONResponse({"status": "success", **result})
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-    except Exception as e:
-        logger.error(f"Error generating practice exam: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception:
+        logger.exception("Error generating practice exam")
+        raise HTTPException(status_code=502, detail="Practice exam generation service failed")
 
 
-class PracticeExamAnswer(BaseModel):
-    question_id: str
-    type: str
-    prompt: str
-    correct_answer: str
-    user_answer: str
-    points: float = 1
-
-
-class GradePracticeExamRequest(BaseModel):
-    answers: List[PracticeExamAnswer]
-
-
-@app.post("/practice-exam/grade")
-async def grade_practice_exam(request: GradePracticeExamRequest) -> JSONResponse:
-    """
-    /practice-exam/grade endpoint - grades a submitted practice exam. mcq/tf are compared
-    directly; numeric, short_answer and long_answer are graded by the LLM. Unlike
-    /verify-answer, this does NOT touch knowledge-graph confidence scores.
-
-    Returns:
-        JSONResponse: {"status": "success", "score": float, "total": float,
-                       "results": [{"question_id", "isCorrect", "feedback", "points_earned"}]}
-    """
-
-    async def grade_one(a: PracticeExamAnswer) -> dict:
-        if not a.user_answer.strip():
-            return {"question_id": a.question_id, "isCorrect": False,
-                    "feedback": "No answer given.", "points_earned": 0}
-        if a.type in ("mcq", "tf"):
-            correct = a.user_answer.strip().lower() == a.correct_answer.strip().lower()
-            feedback = "Correct!" if correct else f"The correct answer is: {a.correct_answer}"
-        else:
-            correct, feedback, _ = await verify_user_answer(
-                a.prompt, a.user_answer, a.correct_answer
-            )
-        return {"question_id": a.question_id, "isCorrect": bool(correct),
-                "feedback": feedback, "points_earned": a.points if correct else 0}
-
+@app.post("/practice-exam/grade", dependencies=[Depends(require_exam_service)])
+async def grade_practice_exam_endpoint(request: GradePracticeExamRequest) -> JSONResponse:
+    """Internal service: Express supplies the persisted exam key and user answers."""
     try:
-        results = await asyncio.gather(*(grade_one(a) for a in request.answers))
-        return JSONResponse({
-            "status": "success",
-            "score": sum(r["points_earned"] for r in results),
-            "total": sum(a.points for a in request.answers),
-            "results": list(results),
-        })
-    except Exception as e:
-        logger.error(f"Error grading practice exam: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        return JSONResponse(await grade_exam_service(request))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception:
+        logger.exception("Error grading practice exam")
+        raise HTTPException(status_code=502, detail="Practice exam grading service failed")
 
 
 @app.get("/")

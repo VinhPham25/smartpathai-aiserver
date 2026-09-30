@@ -1,0 +1,62 @@
+"""Endpoint adapters with graph/model calls mocked. No network or database access."""
+import asyncio
+import io
+import os
+import unittest
+from unittest.mock import AsyncMock, patch
+
+# Importing helpers creates an OpenAI client but performs no calls. Explicit test config
+# avoids loading the real key/Neo4j settings when running from a mounted checkout.
+with patch.dict(os.environ, {'OPENAI_API_KEY': 'local-test-placeholder',
+                            'NEO4J_URI': 'bolt://127.0.0.1:7688',
+                            'NEO4J_USERNAME': 'neo4j', 'NEO4J_PASSWORD': 'local-test'}):
+    import api
+from fastapi import HTTPException, UploadFile
+from tests.test_practice_exam import graph, exam
+from upload_parsing import parse_uploaded_pdf
+from pathlib import Path
+
+
+class EndpointTests(unittest.TestCase):
+    def test_sample_pdf_preserves_heading_and_instructions(self):
+        fixture = Path(__file__).parent / 'fixtures/practice_exam/chem_practice_exam.pdf'
+        with fixture.open('rb') as stream:
+            content = asyncio.run(parse_uploaded_pdf(UploadFile(filename='../../sample.pdf', file=stream)))
+        text = '\n'.join(content['text'])
+        self.assertIn('CHEM 1211 Practice Exam 2', text)
+        self.assertIn('Time: 50 minutes', text)
+        self.assertIn('Part I', text)
+
+    def test_token_fails_closed(self):
+        with patch.dict(os.environ, {'PRACTICE_EXAM_SERVICE_TOKEN': ''}):
+            with self.assertRaises(HTTPException) as raised: api.require_exam_service('any')
+            self.assertEqual(raised.exception.status_code, 503)
+        with patch.dict(os.environ, {'PRACTICE_EXAM_SERVICE_TOKEN': 'local-token'}):
+            for token in [None, 'wrong']:
+                with self.assertRaises(HTTPException) as raised: api.require_exam_service(token)
+                self.assertEqual(raised.exception.status_code, 401)
+            api.require_exam_service('local-token')
+
+    def test_generation_uses_requested_graph_not_notes(self):
+        upload = UploadFile(filename='sample.pdf', file=io.BytesIO(b'%PDF-test'))
+        with patch.object(api, 'parse_uploaded_pdf', new=AsyncMock(return_value={'text': ['sample']})), \
+             patch.object(api, 'showGraph', return_value=graph()) as fetch, \
+             patch.object(api, 'generate_practice_exam', return_value={'exam': exam().model_dump()}) as generate:
+            response = asyncio.run(api.generate_practice_exam_endpoint('owned-graph', upload))
+        self.assertEqual(response.status_code, 200)
+        fetch.assert_called_once_with('owned-graph')
+        generate.assert_called_once_with(graph(), 'sample')
+
+    def test_missing_graph_is_404_and_non_pdf_is_400(self):
+        with self.assertRaises(HTTPException) as raised:
+            asyncio.run(api.generate_practice_exam_endpoint('graph', UploadFile(filename='sample.txt', file=io.BytesIO(b'bad'))))
+        self.assertEqual(raised.exception.status_code, 400)
+        with patch.object(api, 'parse_uploaded_pdf', new=AsyncMock(return_value={'text': ['sample']})), \
+             patch.object(api, 'showGraph', return_value={'nodes': []}):
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(api.generate_practice_exam_endpoint('graph', UploadFile(filename='sample.pdf', file=io.BytesIO(b'%PDF'))))
+        self.assertEqual(raised.exception.status_code, 404)
+
+
+if __name__ == '__main__':
+    unittest.main()
