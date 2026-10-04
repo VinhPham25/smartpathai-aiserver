@@ -39,6 +39,23 @@ def graph():
     ], 'relationships': [{'source': 'n1', 'target': 'n2', 'type': 'HAS_FORMULA'}]}
 
 
+def generated_question(schema):
+    return schema(stem=question().stem, **{
+        'q1-p1': pe._PartContent(**{k: getattr(question().parts[0], k)
+                                  for k in ['prompt', 'answer', 'explanation', 'rubric']}),
+        'q1-p2': pe._MCQContent(prompt='Concentration?', choices=['1 M', '2 M', '3 M', '4 M'],
+                               correct_choice_index=1, explanation='M = n/V', rubric='Exact choice'),
+    })
+
+
+def repaired_question(schema, answer, explanation):
+    return schema(**{
+        'q1-p1': pe._WrittenSolution(answer=answer, explanation=explanation, rubric='Amount'),
+        'q1-p2': pe._MCQSolution(choices=['1 M', '2 M', '3 M', '4 M'], correct_choice_index=1,
+                                explanation='M = n/V', rubric='Exact choice'),
+    })
+
+
 class FakeModel:
     def with_structured_output(self, schema):
         self.schema = schema
@@ -46,9 +63,9 @@ class FakeModel:
     def invoke(self, prompt):
         if self.schema.__name__ == 'ExamConceptMappings':
             return self.schema(q1=pe._Mapping(concept_ids=['n1']))
-        return {pe.ExamBlueprint: blueprint(), pe._GeneratedQuestion: pe._GeneratedQuestion(stem=question().stem, parts=[
-                pe._PartContent(**{k:getattr(p,k) for k in ['prompt','choices','answer','explanation','rubric']}) for p in question().parts]),
-            pe._Check: pe._Check(issues=[])}[self.schema]
+        if self.schema.__name__ == '_GeneratedQuestion':
+            return generated_question(self.schema)
+        return {pe.ExamBlueprint: blueprint(), pe._Check: pe._Check(issues=[])}[self.schema]
     async def ainvoke(self, prompt):
         return pe._QuestionGrade(results=[pe._PartGrade(part_id='q1-a', points_earned=1, feedback='Correct method, incorrect final value')])
 
@@ -122,17 +139,116 @@ class PracticeExamTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 asyncio.run(pe.grade_practice_exam(pe.GradePracticeExamRequest(exam=exam(), answers=answers)))
 
+    def test_mcq_answer_is_derived_from_choice_index(self):
+        content = pe._MCQContent(prompt='Concentration?', choices=['1 M', '2 M', '3 M', '4 M'],
+                                 correct_choice_index=1, explanation='M = n/V', rubric='Exact choice')
+        content.choices[1] = ' 2 M '
+        self.assertEqual(pe._solution(content, 'mcq')['answer'], '2 M')
+        for changes in ({'correct_choice_index': 4}, {'choices': ['1 M', '2 M', '3 M']}):
+            with self.assertRaises(ValueError):
+                pe._MCQContent(**{**content.model_dump(), **changes})
+        with self.assertRaises(ValueError):
+            pe._solution(content, 'numeric')
+        invalid = question()
+        invalid.parts[1].choices[2] = '2 M'
+        with self.assertRaises(ValueError):
+            pe.validate_question(invalid, blueprint().sections[0].questions[0], ['topic-molarity'])
+
+    def test_solution_repair_preserves_question_and_rechecks_answers(self):
+        checks = []
+        repairs = []
+        def model(*args):
+            fake = FakeModel()
+            original = fake.invoke
+            def invoke(prompt):
+                if fake.schema is pe._Check:
+                    checks.append(prompt)
+                    return pe._Check(issues=[pe._CheckIssue(part_id='q1-p1',
+                        problem='Key disagrees with the calculation', corrected_answer='2 mol')]
+                        if len(checks) == 1 else [])
+                if fake.schema.__name__ == '_RepairedQuestion':
+                    repairs.append(prompt)
+                    return repaired_question(fake.schema, '2 mol', 'Two moles given')
+                value = original(prompt)
+                if fake.schema.__name__ == '_GeneratedQuestion':
+                    getattr(value, 'q1-p1').answer = '3 mol'
+                return value
+            fake.invoke = invoke
+            return fake
+        with patch.object(pe, '_llm', side_effect=model):
+            result = pe.generate_practice_exam(graph(), 'Sample exam')
+        q = result['exam']['sections'][0]['questions'][0]
+        self.assertEqual(q['stem'], question().stem)
+        self.assertEqual([p['prompt'] for p in q['parts']], [p.prompt for p in question().parts])
+        self.assertEqual(q['parts'][0]['answer'], '2 mol')
+        self.assertEqual(len(repairs), 1)
+        self.assertEqual(len(checks), 2)
+        with self.assertRaises(ValueError):
+            pe._question_schema(blueprint().sections[0].questions[0], repair=True)(**{
+                'q1-a': {'prompt': 'Changed givens', 'answer': '2 mol',
+                         'explanation': 'Given', 'rubric': 'Correct'}})
+
+    def test_identical_answer_correction_does_not_trigger_repair(self):
+        def model(*args):
+            fake = FakeModel()
+            original = fake.invoke
+            def invoke(prompt):
+                if fake.schema is pe._Check:
+                    return pe._Check(issues=[pe._CheckIssue(part_id='q1-p1',
+                        problem='Incorrect answer', corrected_answer='2 mol')])
+                return original(prompt)
+            fake.invoke = invoke
+            return fake
+        with patch.object(pe, '_llm', side_effect=model):
+            result = pe.generate_practice_exam(graph(), 'Sample exam')
+        self.assertEqual(result['exam']['sections'][0]['questions'][0]['parts'][0]['answer'], '2 mol')
+
+    def test_explanation_error_is_not_ignored_when_corrected_key_matches(self):
+        def model(*args):
+            fake = FakeModel()
+            original = fake.invoke
+            def invoke(prompt):
+                if fake.schema is pe._Check:
+                    return pe._Check(issues=[pe._CheckIssue(part_id='q1-p1',
+                        kind='explanation', problem='Explanation uses an incorrect calculation', corrected_answer='2 mol')])
+                if fake.schema.__name__ == '_RepairedQuestion':
+                    return repaired_question(fake.schema, '2 mol', 'Still incorrect')
+                return original(prompt)
+            fake.invoke = invoke
+            return fake
+        with patch.object(pe, '_llm', side_effect=model):
+            with self.assertRaisesRegex(ValueError, 'Explanation uses an incorrect calculation'):
+                pe.generate_practice_exam(graph(), 'Sample exam')
+
+    def test_failed_repair_still_rejects_the_exam(self):
+        fake_issue = pe._Check(issues=[pe._CheckIssue(part_id='q1-p1',
+            problem='Calculation still wrong', corrected_answer='4 mol')])
+        def model(*args):
+            fake = FakeModel()
+            original = fake.invoke
+            def invoke(prompt):
+                if fake.schema is pe._Check:
+                    return fake_issue
+                if fake.schema.__name__ == '_RepairedQuestion':
+                    return repaired_question(fake.schema, '3 mol', 'Incorrect')
+                return original(prompt)
+            fake.invoke = invoke
+            return fake
+        with patch.object(pe, '_llm', side_effect=model):
+            with self.assertRaisesRegex(ValueError, 'Unable to generate a valid question'):
+                pe.generate_practice_exam(graph(), 'Sample exam')
+
     def test_shape_failure_retries_whole_slot_and_does_not_append_duplicates(self):
         calls = []
         def model(*args):
             fake = FakeModel()
             original = fake.invoke
             def invoke(prompt):
-                if fake.schema is pe._GeneratedQuestion:
+                if fake.schema.__name__ == '_GeneratedQuestion':
                     calls.append(1)
-                    q = pe._GeneratedQuestion(stem=question().stem, parts=[
-                        pe._PartContent(**{k:getattr(p,k) for k in ['prompt','choices','answer','explanation','rubric']}) for p in question().parts])
-                    if len(calls) == 1: q.parts.pop()
+                    q = generated_question(fake.schema)
+                    if len(calls) == 1:
+                        fake.schema(**q.model_dump(exclude={'q1-p2'}))
                     return q
                 return original(prompt)
             fake.invoke = invoke
