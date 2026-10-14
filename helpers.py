@@ -1710,7 +1710,6 @@ def get_single_node_context(
             exposure_count: COALESCE(n.exposure_count, 0),
             node_identifier: node_identifier
         } as nodeInfo
-        LIMIT 100
     """
 
     result = session.run(query, {"graph_id": graph_id, "used_nodes": list(used_nodes)})
@@ -1719,39 +1718,58 @@ def get_single_node_context(
     if not nodes:
         return None
 
-    # If we have confidence data, prioritize low-confidence topics
+    # # Prioritize concepts based on their confidence scores
     if confidence_dict:
-        # Separate nodes into low confidence (< 0.5) and others
+        # Separate assessed weak, unassessed, and stronger concepts
         low_confidence_nodes = []
+        unassessed_nodes = []
         other_nodes = []
 
         for record in nodes:
             info = record["nodeInfo"]
-            topic_id = info.get("topicID")
-            if topic_id:
-                confidence = confidence_dict.get(topic_id, 0.5)
-            else:
-                confidence = 0.5  # Default for non-topic nodes
 
-            if confidence <= 0.5:
+            concept_id = info.get("topicID") or info.get("node_id")
+
+            confidence = confidence_dict.get(concept_id)
+
+            if confidence is None:
+                unassessed_nodes.append(record)
+            elif confidence <= 0.5:
                 low_confidence_nodes.append((record, confidence))
             else:
                 other_nodes.append((record, confidence))
 
-        # 80% chance to pick from low confidence nodes if available
-        if low_confidence_nodes and random.random() < 0.8:
-            weights = [1.0 - conf for _, conf in low_confidence_nodes]
-            selected_record = random.choices(
-                [rec for rec, _ in low_confidence_nodes], weights=weights, k=1
+        #priority 1: select weakest concepts first
+        if low_confidence_nodes:
+            selected_record = min(
+                low_confidence_nodes, key = lambda item: item[1]
             )[0]
+        #priority 2: select unassessed topics after finished all weak ones
+        elif unassessed_nodes:
+            # Prioritize unassessed concepts with the most supporting context
+            def richness_score(record):
+                info = record["nodeInfo"]
+                return (
+                    len(info.get("definitions", []))
+                    + len(info.get("examples", []))
+                    + len(info.get("subtopics", []))
+                    + int(bool(info.get("text")))
+                    + int(bool(info.get("name")))
+                )
+            selected_record = max(
+                unassessed_nodes,
+                key=richness_score
+            )
+
+        #priority 3: select strongest topics (weakest ones first)
         elif other_nodes:
-            selected_record = random.choice([rec for rec, _ in other_nodes])
-        elif low_confidence_nodes:
-            selected_record = random.choice([rec for rec, _ in low_confidence_nodes])
+            selected_record = min(
+                other_nodes, key = lambda item: item[1]
+            )[0]
         else:
             return None
     else:
-        # No confidence data, pick randomly with richness scoring
+        # No confidence data: prioritize concepts with richer context
         nodes_with_richness = []
         for record in nodes:
             info = record["nodeInfo"]
@@ -1769,18 +1787,20 @@ def get_single_node_context(
 
         # Sort by richness and add some randomness
         nodes_with_richness.sort(key=lambda x: x[1], reverse=True)
-        # Pick from top 50% with randomness
-        top_half = max(1, len(nodes_with_richness) // 2)
-        selected_record = random.choice(nodes_with_richness[:top_half])[0]
+
+        # Select the node with the highest richness score
+        selected_record = nodes_with_richness[0][0]
 
     info = selected_record["nodeInfo"]
 
-    # Get confidence score (only for Topics)
-    topic_id = info.get("topicID")
-    confidence = (
-        confidence_dict.get(topic_id, 0.5) if (confidence_dict and topic_id) else 0.5
-    )
+    # Get confidence using the same concept ID as progress tracking
+    concept_id = info.get("topicID") or info.get("node_id")
 
+    confidence = (
+        confidence_dict.get(concept_id)
+        if confidence_dict
+        else None
+    )
     # Format the context based on node type
     node_labels = info.get("node_labels", [])
     node_name = info.get("name") or info.get("text") or "Unknown"
@@ -1817,6 +1837,7 @@ def get_single_node_context(
 
     # If topic_id is None (non-Topic nodes), use node_id as the conceptId
     # This ensures all nodes have a consistent identifier for confidence tracking
+    topic_id = info.get("topicID")
     concept_id = topic_id if topic_id else node_id
 
     return {
@@ -2136,8 +2157,18 @@ def generate_langchain_questions(
                     "topic_name", "Unknown"
                 )
                 node_type = topic_data.get("node_type", "Node")
+
+                #change
+                confidence_score = topic_data["confidence_score"]
+
+                confidence_display = (
+                    f"{confidence_score:.2f}"
+                    if confidence_score is not None
+                    else "Unassessed"
+                )
+
                 logger.info(
-                    f"{node_type}: {node_name}, Confidence: {topic_data['confidence_score']:.2f}, Type: {question_type}, Difficulty: {difficulty}"
+                    f"{node_type}: {node_name}, Confidence: {confidence_display}, Type: {question_type}, Difficulty: {difficulty}"
                 )
 
                 # Update exposure count after selecting this node (only for Topics)
