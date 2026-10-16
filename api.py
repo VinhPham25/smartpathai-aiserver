@@ -1,12 +1,13 @@
 import asyncio
 import logging
 import os
+import secrets
 import shutil
 import threading
 import uuid
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Query, UploadFile
+from fastapi import FastAPI, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from helpers import (
@@ -1261,7 +1262,10 @@ class QuizClarifyRequest(BaseModel):
 
 
 @app.post("/clarify-quiz-question")
-async def clarify_quiz_question(request: QuizClarifyRequest) -> JSONResponse:
+async def clarify_quiz_question(
+    request: QuizClarifyRequest,
+    x_quiz_clarify_token: Optional[str] = Header(None),
+) -> JSONResponse:
     """
     /clarify-quiz-question endpoint - answers a student's clarifying question during a quiz without revealing the answer.
     Separate from /generate-conversation-response because the chat prompt answers directly and pulls in graph facts.
@@ -1270,6 +1274,12 @@ async def clarify_quiz_question(request: QuizClarifyRequest) -> JSONResponse:
         JSONResponse: { "status": "success", "message": str }
     """
 
+    expected_token = os.getenv("QUIZ_CLARIFY_SERVICE_TOKEN")
+    if not expected_token:
+        logger.error("QUIZ_CLARIFY_SERVICE_TOKEN is not configured")
+        raise HTTPException(status_code=503, detail="Quiz clarification service is not configured")
+    if not x_quiz_clarify_token or not secrets.compare_digest(x_quiz_clarify_token, expected_token):
+        raise HTTPException(status_code=401, detail="Unauthorized")
     if not request.student_question.strip():
         raise HTTPException(status_code=400, detail="student_question is required")
     try:
