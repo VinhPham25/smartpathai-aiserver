@@ -1934,6 +1934,29 @@ def update_topic_exposure(session: neo4j.Session, graph_id: str, topic_name: str
         )
 
 
+def shuffle_mcq_options(options: List[str], correct_answer: str) -> Tuple[List[str], str]:
+    """
+    Shuffle "A) ..."-style MCQ options and return (relabeled options, new correct letter).
+    The LLM tends to put the right answer at A; this spreads it across A-D.
+    Returns the inputs unchanged if they aren't 4 lettered options with a valid answer letter.
+    """
+    letters = "ABCD"
+    letter = (correct_answer or "").strip().upper()[:1]
+    if len(options) != 4 or letter not in letters:
+        return options, correct_answer
+    texts = []
+    for i, opt in enumerate(options):
+        opt = opt.strip()
+        if not opt.upper().startswith(f"{letters[i]})"):
+            return options, correct_answer
+        texts.append(opt[2:].strip())
+    order = list(range(4))
+    random.shuffle(order)
+    shuffled = [texts[i] for i in order]
+    new_letter = letters[order.index(letters.index(letter))]
+    return [f"{letters[i]}) {t}" for i, t in enumerate(shuffled)], new_letter
+
+
 def generate_langchain_questions(
     graph_id: str,
     num_questions: int = 5,
@@ -2316,6 +2339,9 @@ def generate_langchain_questions(
                                 "C) Missing option",
                                 "D) Missing option",
                             ]
+                        q["options"], q["correct_answer"] = shuffle_mcq_options(
+                            q["options"], q["correct_answer"]
+                        )
                         question_text = question_text + "\n" + "\n".join(q["options"])
                     elif q["type"] == "open_ended":
                         # Open-ended questions don't need formatting, just use as-is
