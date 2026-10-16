@@ -22,6 +22,7 @@ from helpers import (
     generate_questions_with_answers,
     get_driver,
     get_user_progress,
+    quiz_clarify_response,
     showGraph,
     store_graph_metadata,
     update_confidence_score,
@@ -1243,6 +1244,44 @@ async def verify_answer(request: VerifyAnswerRequest) -> JSONResponse:
         )
     except Exception as e:
         logger.error(f"Error verifying answer: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class QuizClarifyRequest(BaseModel):
+    """
+    Request model for the /clarify-quiz-question endpoint.
+
+    Args:
+        BaseModel: The base model from Pydantic used for request validation and parsing.
+    """
+
+    question: str
+    student_question: str
+    correct_answer: str
+
+
+@app.post("/clarify-quiz-question")
+async def clarify_quiz_question(request: QuizClarifyRequest) -> JSONResponse:
+    """
+    /clarify-quiz-question endpoint - answers a student's clarifying question during a quiz without revealing the answer.
+    Separate from /generate-conversation-response because the chat prompt answers directly and pulls in graph facts.
+
+    Returns:
+        JSONResponse: { "status": "success", "message": str }
+    """
+
+    if not request.student_question.strip():
+        raise HTTPException(status_code=400, detail="student_question is required")
+    try:
+        message = await asyncio.to_thread(
+            quiz_clarify_response,
+            request.question,
+            request.student_question,
+            request.correct_answer,
+        )
+        return JSONResponse({"status": "success", "message": message})
+    except Exception as e:
+        logger.error(f"Error clarifying quiz question: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

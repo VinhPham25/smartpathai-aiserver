@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import random
+import re
 from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
 
@@ -1088,6 +1089,89 @@ def chat_generate_conversation_response(user_prompt: str, graph_id: str) -> str:
     except Exception as e:
         logger.error(f"Error generating Chatbot Response: {str(e)}")
         raise  # Re-raise the exception to handle it in the API
+
+
+QUIZ_CLARIFY_FALLBACK = (
+    "I can't explain that during the quiz without giving away the answer. "
+    "Try asking what a specific word in the question means."
+)
+
+
+def reveals_answer(reply: str, question: str, correct_answer: str) -> bool:
+    """
+    Check whether a clarification reply contains the correct answer's wording.
+
+    Strips a leading choice letter ("A) ATP" -> "ATP") and looks for that text as whole words.
+    Ignores True/False answers and answer text the question stem (before the choices) already contains.
+    """
+
+    answer = re.sub(r"^[A-Da-d][).]\s*", "", correct_answer.strip())
+    if len(answer) < 3 or answer.lower() in ("true", "false"):
+        return False
+    stem = re.split(r"(?:^|\s)[A-Da-d][).]\s", question, maxsplit=1)[0]
+    pattern = re.compile(rf"\b{re.escape(answer)}(e?s)?\b", re.IGNORECASE)
+    return bool(pattern.search(reply)) and not pattern.search(stem)
+
+
+def quiz_clarify_response(question: str, student_question: str, correct_answer: str) -> str:
+    """
+    Answer a student's clarifying question during a quiz without revealing the answer.
+
+    Unlike the chat assistant, this uses no graph context (which would pull in facts that answer
+    the question) and is told the correct answer only so it can avoid it.
+
+    Args:
+        question (str): The quiz question, including its answer choices.
+        student_question (str): What the student asked.
+        correct_answer (str): The correct answer, used only to steer away from it.
+
+    Returns:
+        str: A short clarification, or a fixed refusal if the reply would reveal the answer.
+    """
+
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+    openai.api_key = api_key
+
+    system = f"""You help a student understand a quiz question while they take it, without helping them answer it.
+You are told the correct answer only so you can avoid revealing it. Correct answer (secret): {correct_answer}
+
+Rules:
+- Never state, hint at, or imply which choice is correct. Never rule a choice in or out either: saying a choice is "not" what the question asks, or comes "before"/"after"/"instead of" something the question asks about, gives the answer away by elimination.
+- Never use the words of the correct answer in your reply.
+- You may explain what a word means in general, as a dictionary would, without connecting it to what the question asks (no "first", "main", "primary", "produces", etc. in relation to the question's criterion).
+- If the student asks whether a choice is right, wrong, or fits the question, decline in one sentence and offer to define a term instead.
+- If explaining something would give the answer away, say you can't explain that one during the quiz.
+- If the student asks for the answer or a hint, decline in one sentence and offer to explain a term.
+- Reply in 2-4 sentences. Don't end with a question.
+
+Examples (question: "What is the first stage of cellular respiration?"):
+- Student: "Is the Krebs cycle the first stage?" Good: "I can't say whether a choice fits during the quiz, but I can explain what any term means." Bad: "The Krebs cycle comes after another stage."
+- Student: "What is fermentation?" Good: "Fermentation is a way some cells break down sugar without oxygen." Bad: "Fermentation isn't part of the main pathway the question is about." """
+
+    try:
+        response = openai.chat.completions.create(
+            model="gpt-4o-mini",
+            temperature=0.2,
+            messages=[
+                {"role": "system", "content": system},
+                {
+                    "role": "user",
+                    "content": f"Quiz question:\n{question}\n\nStudent's question: {student_question}",
+                },
+            ],
+        )
+        reply = response.choices[0].message.content.strip()
+    except Exception as e:
+        logger.error(f"Error generating quiz clarification: {str(e)}")
+        raise
+
+    # ponytail: only catches the answer's exact wording; paraphrases rely on the prompt above.
+    if reveals_answer(reply, question, correct_answer):
+        logger.info("Quiz clarification blocked: reply contained the correct answer")
+        return QUIZ_CLARIFY_FALLBACK
+    return reply
 
 
 @deprecated(
