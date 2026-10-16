@@ -1,4 +1,5 @@
 import logging
+import uuid
 from typing import List
 
 from neo4j import GraphDatabase
@@ -49,10 +50,10 @@ class Neo4jHandler:
         for n in valid_nodes:
             if "properties" not in n or not isinstance(n["properties"], dict):
                 n["properties"] = {}
-            # Your prompts require topicID for Topic nodes
-            if n["label"] == "Topic" and "topicID" not in n["properties"]:
-                import uuid
-
+            # topicID is always generated here, never taken from the LLM: it echoes the
+            # prompt's "apoc.create.uuid()" as a literal string or reuses example ids.
+            # Only applied on create (apoc.merge.node onCreate), so existing ids are kept.
+            if n["label"] == "Topic" or "topicID" in n["properties"]:
                 n["properties"]["topicID"] = str(uuid.uuid4())
 
         valid_names = {n["name"] for n in valid_nodes}

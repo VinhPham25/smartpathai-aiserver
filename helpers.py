@@ -554,7 +554,7 @@ async def chat_generate_json(
         Rules:
         1) Output ONLY JSON (one top-level object). No explanation, no backticks, no extra keys.
         2) Every node and relationship MUST include 'graphId': "{graph_id}" in their properties.
-        3) For each Topic node set 'topicID' (apoc.create.uuid()) in properties if applicable; include 'confidence' numeric 0.0-1.0 when available.
+        3) Do NOT include 'topicID' (the server assigns it); include 'confidence' numeric 0.0-1.0 when available.
         4) Do NOT deduplicate or prune: include EVERYTHING you can identify in the text. 
         5) ABSOLUTE RULE, MOST IMPORTANT:Aim for at least {min_nodes} nodes in this batch. Each node MUST have a valid relationship to at least one other node (no orphans).
         6) Ensure connectivity: prefer links to the center Topic where possible. If you can identify the center name, use it; otherwise set isCenter:true for the detected center.
