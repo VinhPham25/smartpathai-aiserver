@@ -9,9 +9,10 @@ services:
       NEO4J_USERNAME: ${NEO4J_USERNAME:?NEO4J_USERNAME must be set}
       NEO4J_PASSWORD: ${NEO4J_PASSWORD:?NEO4J_PASSWORD must be set}
     ports:
-      - "8000:8000"
+      # The AI Dockerfile runs Uvicorn on container port 8080.
+      - "8000:8080"
     healthcheck:
-      test: ["CMD", "python", "-c", "import socket; s=socket.socket(); s.settimeout(2); s.connect(('127.0.0.1', 8000)); s.close()"]
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(); s.settimeout(2); s.connect(('127.0.0.1', 8080)); s.close()"]
       interval: 10s
       timeout: 5s
       retries: 5

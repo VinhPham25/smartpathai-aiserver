@@ -56,7 +56,7 @@ cp smartpathai-aiserver/dockerFiles/.env.example ./.env
 docker compose -f docker-compose.yml up --build
 ```
 
-The AI `Dockerfile` uses port **8080**. This compose file maps `8000:8000`. Prefer **dev overlay** (below), which runs uvicorn on 8000, or change the mapping to `8000:8080`.
+The AI `Dockerfile` uses port **8080**. The compose file maps host port **8000** to container port **8080** (`8000:8080`).
 
 4. Live dev (bind-mount + `--reload` on port 8000):
 
