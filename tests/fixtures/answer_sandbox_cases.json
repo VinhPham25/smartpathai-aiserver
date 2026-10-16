@@ -1,0 +1,20 @@
+[
+  {"id": "rect-area", "question": "A rectangle has a perimeter of 36 cm and its length is twice its width. What is its area in square centimeters?", "key": "72 cm^2", "expected": "match"},
+  {"id": "rect-area-wrong", "question": "A rectangle has a perimeter of 36 cm and its length is twice its width. What is its area in square centimeters?", "key": "64 cm^2", "expected": "mismatch", "why_wrong": "guessed 8x8 square"},
+  {"id": "quadratic", "question": "Find the larger root of 3x^2 - 12x + 9 = 0.", "key": "x = 3", "expected": "match"},
+  {"id": "derivative", "question": "Let f(x) = x^3 sin(x). Evaluate f'(pi/2), rounded to two decimal places.", "key": "7.40", "expected": "match"},
+  {"id": "integral", "question": "Evaluate the definite integral of (3x^2 + 2x) dx from x = 0 to x = 2.", "key": "12", "expected": "match"},
+  {"id": "integral-wrong", "question": "Evaluate the definite integral of (3x^2 + 2x) dx from x = 0 to x = 2.", "key": "10", "expected": "mismatch", "why_wrong": "arithmetic slip"},
+  {"id": "compound", "question": "You invest $1,000 at 5% interest compounded annually. How much is the account worth after 10 years? Round to the nearest cent.", "key": "$1,628.89", "expected": "match"},
+  {"id": "compound-wrong", "question": "You invest $1,000 at 5% interest compounded annually. How much is the account worth after 10 years? Round to the nearest cent.", "key": "$1,500.00", "expected": "mismatch", "why_wrong": "used simple interest"},
+  {"id": "dice", "question": "Two fair six-sided dice are rolled. What is the probability that the sum is 7?", "key": "1/6", "expected": "match"},
+  {"id": "dice-wrong", "question": "Two fair six-sided dice are rolled. What is the probability that the sum is 7?", "key": "7/36", "expected": "mismatch", "why_wrong": "miscounted outcomes"},
+  {"id": "mean", "question": "Find the mean of the data set 4, 8, 15, 16, 23, 42.", "key": "18", "expected": "match"},
+  {"id": "pop-sd", "question": "Find the population standard deviation of 2, 4, 4, 4, 5, 5, 7, 9.", "key": "2", "expected": "match"},
+  {"id": "odd-sum-wrong", "question": "What is the sum of the first 50 positive odd integers?", "key": "2550", "expected": "mismatch", "why_wrong": "that's the sum of the first 50 even integers"},
+  {"id": "limit", "question": "Evaluate the limit of sin(3x)/x as x approaches 0.", "key": "3", "expected": "match"},
+  {"id": "system-wrong", "question": "Solve the system 2x + 3y = 12 and x - y = 1. What is x + y?", "key": "6", "expected": "mismatch", "why_wrong": "x=3, y=2 so x+y=5"},
+  {"id": "choose-wrong", "question": "A club has 10 members. In how many ways can a 3-person committee be chosen?", "key": "720", "expected": "mismatch", "why_wrong": "counted ordered selections (permutations)"},
+  {"id": "concept-derivative", "question": "Explain what the derivative of a function represents geometrically.", "key": "The slope of the tangent line to the graph at a point.", "expected": "not_applicable"},
+  {"id": "concept-proof", "question": "Prove that the square root of 2 is irrational.", "key": "Assume sqrt(2) = p/q in lowest terms; then p and q are both even, a contradiction.", "expected": "not_applicable"}
+]
