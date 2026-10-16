@@ -6,6 +6,7 @@ import threading
 import uuid
 from typing import Optional
 
+import certifi
 from fastapi import FastAPI, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -35,6 +36,12 @@ from typing_extensions import deprecated
 
 # Load logger
 logger = logging.getLogger(__name__)
+
+# Neo4j Aura's certificate chains to a root that many local Pythons don't trust: Windows only
+# downloads it on demand, and python.org builds on macOS ship with no roots at all. The driver
+# then fails with "Unable to retrieve routing information". Python's TLS reads SSL_CERT_FILE,
+# so point it at certifi's bundle unless the environment already sets one.
+os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 # Initialize FastAPI app
 app = FastAPI()
