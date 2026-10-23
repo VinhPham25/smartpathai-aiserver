@@ -4,6 +4,7 @@ import logging
 import os
 import random
 import re
+import time
 from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
 
@@ -1594,6 +1595,32 @@ def generate_questions_with_answers(graph_id: str) -> List[Dict]:
     finally:
         driver.close()
 
+CONFIDENCE_DECAY_RATE = 0.05
+CONFIDENCE_DECAY_INTERVAL_DAYS = 30
+
+
+def calculate_decayed_confidence(
+    confidence_score: float,
+    last_practiced_at: int,
+    current_time_ms: int,
+) -> float:
+    """Calculate confidence decay based on days since last practice."""
+
+    if last_practiced_at is None:
+        return confidence_score
+
+    milliseconds_per_day = 24 * 60 * 60 * 1000
+
+    days_elapsed = max(
+        0,
+        (current_time_ms - last_practiced_at) / milliseconds_per_day
+    )
+
+    decay_amount = (
+        days_elapsed / CONFIDENCE_DECAY_INTERVAL_DAYS
+    ) * CONFIDENCE_DECAY_RATE
+
+    return max(0.0, min(1.0, confidence_score - decay_amount))
 
 def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
     """
@@ -1622,12 +1649,23 @@ def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
                 """
                 MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
                 WHERE n.graphId = $graph_id
-                RETURN COALESCE(n.topicID, elementId(n)) as conceptId, r.confidenceScore as score
+                RETURN COALESCE(n.topicID, elementId(n)) as conceptId,
+                    r.confidenceScore as score,
+                    COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
             """,
                 {"user_id": user_id, "graph_id": graph_id},
             )
 
-            progress_dict = {record["conceptId"]: record["score"] for record in result}
+            current_time_ms = int(time.time() * 1000)
+            progress_dict = {
+                record["conceptId"]: (
+                    calculate_decayed_confidence(record["score"], record["lastPracticedAt"], current_time_ms,
+                    )
+                if record["score"] is not None
+                else None
+                )
+                for record in result
+            }
             logger.info(
                 f"Fetched progress for user {user_id} on graph {graph_id}: {len(progress_dict)} topics found."
             )
@@ -1676,8 +1714,8 @@ async def update_confidence_score(
                     WHERE elementId(n) = $concept_id
                     MERGE (u)-[r:HAS_PROGRESS]->(n)
                     ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
-                    ON MATCH SET r.updatedAt = timestamp()
-                    RETURN r.confidenceScore as score
+                    RETURN r.confidenceScore as score,
+                        COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
                 """,
                     {"user_id": user_id, "concept_id": concept_id},
                 )
@@ -1689,8 +1727,8 @@ async def update_confidence_score(
                     MERGE (t:Topic {topicID: $concept_id})
                     MERGE (u)-[r:HAS_PROGRESS]->(t)
                     ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
-                    ON MATCH SET r.updatedAt = timestamp()
-                    RETURN r.confidenceScore as score
+                    RETURN r.confidenceScore as score,
+                        COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
                 """,
                     {"user_id": user_id, "concept_id": concept_id},
                 )
@@ -1700,7 +1738,11 @@ async def update_confidence_score(
                 logger.error(f"Could not find/create node for concept_id: {concept_id}")
                 return
 
-            current_score = record["score"]
+            current_score = calculate_decayed_confidence(
+                record["score"],
+                record["lastPracticedAt"],
+                int(time.time() * 1000),
+            )
 
             # Update score
             if is_correct:
@@ -1717,7 +1759,7 @@ async def update_confidence_score(
                     """
                     MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
                     WHERE elementId(n) = $concept_id
-                    SET r.confidenceScore = $new_score
+                    SET r.confidenceScore = $new_score, r.updatedAt = timestamp()
                 """,
                     {
                         "user_id": user_id,
@@ -1729,7 +1771,7 @@ async def update_confidence_score(
                 session.run(
                     """
                     MATCH (:User {id: $user_id})-[r:HAS_PROGRESS]->(:Topic {topicID: $concept_id})
-                    SET r.confidenceScore = $new_score
+                    SET r.confidenceScore = $new_score, r.updatedAt = timestamp()
                 """,
                     {
                         "user_id": user_id,
