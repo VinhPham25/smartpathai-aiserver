@@ -13,8 +13,8 @@ Two-repo laptop setup (clone, `.env`, Docker): [Smart-Path-AI/ONBOARDING.md](htt
 3. If the first page looks **handwritten / scanned**, switch the whole file to **Google Document AI OCR**.
 4. Otherwise also extract **embedded images** with PyMuPDF (`fitz`), skipping tiny/decorative ones.
 5. Classify subject (`math` / `science` / `english` / `history` / `default`) unless the caller passed `subject`.
-6. **Pass 1:** chunk text → GPT-4o-mini → JSON nodes/relationships.
-7. **Pass 2:** each image → GPT-4o vision + page text → more JSON nodes/relationships.
+6. **Pass 1:** chunk text → GPT-6 Luna → JSON nodes/relationships.
+7. **Pass 2:** each image → GPT-6 Luna vision + page text → more JSON nodes/relationships.
 8. Bulk upsert into Neo4j (APOC merge), enforce one center `Topic`, generate **embeddings**.
 
 Tables are extracted today but **not** sent into graph generation. That is a known gap, not a hidden feature.
@@ -115,7 +115,7 @@ Setup: [DOCUMENT_AI_SETUP.md](DOCUMENT_AI_SETUP.md).
 - Keeps `png` / `jpeg` / `webp` / `gif`
 - Skips images larger than **10 MB**
 
-Pass 2 sends each image as base64 to GPT-4o with nearby page text (`imagePrompt.txt`). Results merge into the same node/rel lists before one Neo4j upsert.
+Pass 2 sends each image as base64 to GPT-6 Luna with nearby page text (`imagePrompt.txt`). Results merge into the same node/rel lists before one Neo4j upsert.
 
 Deprecated: `chat_generate_cypher_for_image` (raw Cypher). Production uses **JSON**: `chat_generate_json` and `chat_generate_json_for_image`.
 
@@ -131,8 +131,8 @@ Cancellation: `POST /cancel-processing` increments a generation counter. The pro
 
 | Job | Model |
 |-----|--------|
-| Text JSON, subject classify, RAG chat, quizzes, Node-side grading | `gpt-4o-mini` |
-| Image JSON | `gpt-4o` |
+| Text JSON, subject classify, RAG chat, quizzes, Node-side grading | `gpt-6-luna` |
+| Image JSON | `gpt-6-luna` |
 | Node embeddings | `text-embedding-3-small` |
 
 ## HTTP API

@@ -9,13 +9,13 @@ another LLM doing mental math. This module instead:
     2. runs that program in a restricted subprocess, and
     3. compares the computed number against the key with rounding-aware tolerance.
 
-Kept separate from the practice exam pipeline for now; see verify_answer() for the
-single entry point and scripts/eval_answer_sandbox.py for the accuracy check.
+Practice exam generation uses run_code(structured=True) to construct and return checked question data. verify_answer()
+retains the standalone scalar evaluation workflow used by scripts/eval_answer_sandbox.py.
 
 Sandbox model (best effort, not an OS-level jail):
     - static AST check: only allow-listed imports, no dunder access, no string literals
-      except as symbol names (sympy parses strings with eval, so strings are an escape
-      hatch), no eval/exec/open/getattr-style builtins
+      except as symbol names or data in the final structured output assignment,
+      no eval/exec/open/getattr-style builtins
     - restricted builtins + import hook inside the child process
     - separate `python -I` process, empty environment (no API keys), temp working dir,
       hard timeout, capped output
@@ -49,10 +49,10 @@ BLOCKED_NAMES = {
     "autowrap", "ufuncify", "codegen", "test", "doctest", "runtests", "pydoc", "system",
 }
 # Calls whose string arguments are just names, never parsed as code.
-STRING_ARG_CALLS = {"symbols", "Symbol", "Function", "Dummy"}
+STRING_ARG_CALLS = {"symbols", "Symbol", "Function", "Dummy", "MatrixSymbol"}
 SAFE_BUILTINS = [
     "abs", "min", "max", "sum", "range", "len", "round", "pow", "int", "float", "complex",
-    "bool", "list", "tuple", "dict", "set", "frozenset", "enumerate", "zip", "sorted",
+    "bool", "str", "list", "tuple", "dict", "set", "frozenset", "enumerate", "zip", "sorted",
     "reversed", "map", "filter", "all", "any", "divmod", "isinstance", "print",
     "ValueError", "ZeroDivisionError", "ArithmeticError", "Exception",
 ]
@@ -72,21 +72,55 @@ class UnsafeCode(ValueError):
     pass
 
 
-def check_code(code: str) -> None:
+def check_code(code: str, *, structured: bool = False) -> None:
     """Reject code that reaches outside plain math. Raises UnsafeCode with the reason."""
-    if len(code) > MAX_CODE_CHARS:
+    if len(code) > (32_000 if structured else MAX_CODE_CHARS):
         raise UnsafeCode("code is too long")
     try:
         tree = ast.parse(code)
     except SyntaxError as exc:
         raise UnsafeCode(f"syntax error: {exc.msg}") from exc
 
+    if structured and tree.body and not (isinstance(tree.body[-1], ast.Assign)
+            and len(tree.body[-1].targets) == 1 and isinstance(tree.body[-1].targets[0], ast.Name)
+            and tree.body[-1].targets[0].id == 'answer'):
+        raise UnsafeCode("The LAST statement must be answer = {...}. Move all assertions before it; do not print afterward.")
+
     allowed_strings = set()
+    output_strings = set()
+    # Text is allowed only in the final output tree, never as input to math APIs
+    # (several SymPy APIs evaluate strings). Nothing may execute after this assignment.
+    def allow_output_text(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            literal = ast.get_source_segment(code, node) or ''
+            if '\\' in node.value and literal.lstrip('fFuUbB')[:1].lower() != 'r':
+                raise UnsafeCode(f'line {node.lineno}: output containing backslashes must use raw strings (r or rf) to preserve LaTeX')
+            allowed_strings.add(id(node))
+        elif isinstance(node, ast.Dict):
+            for item in [*node.keys, *node.values]:
+                allow_output_text(item)
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            for item in node.elts:
+                allow_output_text(item)
+        elif isinstance(node, ast.JoinedStr):
+            output_strings.add(id(node))
+            for item in node.values:
+                if isinstance(item, ast.FormattedValue):
+                    allow_output_text(item.format_spec)
+                else:
+                    allow_output_text(item)
+
+    if structured and tree.body and isinstance(tree.body[-1], ast.Assign):
+        final = tree.body[-1]
+        if len(final.targets) == 1 and isinstance(final.targets[0], ast.Name) and final.targets[0].id == 'answer':
+            allow_output_text(final.value)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             name = _call_name(node.func)
             if name in STRING_ARG_CALLS:
-                for arg in [*node.args, *(k.value for k in node.keywords)]:
+                args = ([*node.args[:1], *(k.value for k in node.keywords if k.arg == "name")]
+                        if name == "MatrixSymbol" else [*node.args, *(k.value for k in node.keywords)])
+                for arg in args:
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                         allowed_strings.add(id(arg))
 
@@ -107,11 +141,13 @@ def check_code(code: str) -> None:
                 raise UnsafeCode(f"attribute '{node.attr}' is not allowed")
         elif isinstance(node, ast.Name) and node.id.startswith("__"):
             raise UnsafeCode(f"name '{node.id}' is not allowed")
-        elif isinstance(node, ast.JoinedStr):
-            raise UnsafeCode("f-strings are not allowed")
+        elif isinstance(node, ast.JoinedStr) and id(node) not in output_strings:
+            raise UnsafeCode("f-strings are allowed only in the final answer dictionary" if structured else "f-strings are not allowed")
         elif isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
             if id(node) not in allowed_strings:
-                raise UnsafeCode("string literals are only allowed as symbol names")
+                raise UnsafeCode(f"line {node.lineno}: use literal text or raw f-strings directly in the final answer dictionary; "
+                                 "string concatenation (+), helper text variables and text inputs to math APIs are not supported"
+                                 if structured else "string literals are only allowed as symbol names")
         elif isinstance(node, (ast.Global, ast.Nonlocal, ast.AsyncFunctionDef, ast.Await,
                                ast.ClassDef, ast.With, ast.AsyncWith, ast.Lambda)):
             raise UnsafeCode(f"{type(node).__name__} is not allowed")
@@ -148,7 +184,17 @@ def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
 safe = {n: getattr(builtins, n) for n in SAFE}
 safe['__import__'] = guarded_import
 env = {'__builtins__': safe, '__name__': '__sandbox__'}
-exec(compile(code, '<answer>', 'exec'), env)
+try:
+    exec(compile(code, '<answer>', 'exec'), env)
+except AssertionError as exc:
+    tb = exc.__traceback__
+    while tb.tb_next:
+        tb = tb.tb_next
+    values = '; '.join(k + '=' + str(v).replace('\n', ' ')[:200] for k, v in env.items()
+                       if not k.startswith('_') and k != 'answer' and not callable(v))[:2000]
+    print('AssertionError at line ' + str(tb.tb_lineno) + ': ' +
+          code.splitlines()[tb.tb_lineno - 1] + '; values: ' + values, file=sys.stderr)
+    sys.exit(1)
 ans = env['answer']
 numeric = None
 try:
@@ -164,7 +210,8 @@ if numeric is not None:
         numeric = numeric.real
     else:
         numeric = None
-print(json.dumps({'answer': str(ans)[:500], 'numeric': numeric}))
+print(json.dumps({'answer': str(ans)[:500], 'numeric': numeric,
+                  'value': ans if sys.argv[3] == 'structured' else None}, default=str, allow_nan=False))
 """
 
 
@@ -174,13 +221,22 @@ class RunResult:
     answer: Optional[str] = None
     numeric: Optional[float] = None
     error: Optional[str] = None
+    value: object = None
 
 
-def run_code(code: str, timeout: float = TIMEOUT_SECONDS) -> RunResult:
+def run_code(code: str, timeout: float = TIMEOUT_SECONDS, *, structured: bool = False) -> RunResult:
     """Statically check, then execute, model-written code. Never raises."""
     try:
-        check_code(code)
-    except UnsafeCode as exc:
+        if len(code) > (32_000 if structured else MAX_CODE_CHARS):
+            raise UnsafeCode('code is too long')
+        tree = ast.parse(code)
+        if tree.body and isinstance(tree.body[-1], ast.Expr) and not any(
+                isinstance(n, ast.Name) and n.id == 'answer' and isinstance(n.ctx, ast.Store) for n in ast.walk(tree)):
+            tree.body[-1] = ast.Assign(targets=[ast.Name(id='answer', ctx=ast.Store())],
+                                      value=tree.body[-1].value)
+            code = ast.unparse(ast.fix_missing_locations(tree))
+        check_code(code, structured=structured)
+    except (UnsafeCode, SyntaxError) as exc:
         return RunResult(ok=False, error=f"rejected: {exc}")
 
     # Empty environment: the child must not see OPENAI_API_KEY, Neo4j credentials, etc.
@@ -191,7 +247,8 @@ def run_code(code: str, timeout: float = TIMEOUT_SECONDS) -> RunResult:
         try:
             proc = subprocess.run(
                 [sys.executable, "-I", "-c", _CHILD,
-                 json.dumps(sorted(ALLOWED_MODULES)), json.dumps(SAFE_BUILTINS)],
+                 json.dumps(sorted(ALLOWED_MODULES)), json.dumps(SAFE_BUILTINS),
+                 'structured' if structured else 'scalar'],
                 input=code, capture_output=True, text=True, timeout=timeout,
                 cwd=workdir, env=child_env,
             )
@@ -202,10 +259,13 @@ def run_code(code: str, timeout: float = TIMEOUT_SECONDS) -> RunResult:
         last = (proc.stderr or "").strip().splitlines()[-1:] or ["unknown error"]
         return RunResult(ok=False, error=last[0][:MAX_OUTPUT_CHARS])
     try:
-        out = json.loads(proc.stdout.strip().splitlines()[-1][:MAX_OUTPUT_CHARS])
+        line = proc.stdout.strip().splitlines()[-1]
+        if len(line) > (80_000 if structured else MAX_OUTPUT_CHARS):
+            return RunResult(ok=False, error='program output is too large')
+        out = json.loads(line)
     except (ValueError, IndexError):
         return RunResult(ok=False, error="program produced no answer")
-    return RunResult(ok=True, answer=out["answer"], numeric=out["numeric"])
+    return RunResult(ok=True, answer=out["answer"], numeric=out["numeric"], value=out.get('value'))
 
 
 # ---------------------------------------------------------------------------
@@ -303,9 +363,10 @@ QUESTION:
 def _llm():
     from langchain_openai import ChatOpenAI  # lazy: unit tests never touch the API
     return ChatOpenAI(
-        model=os.getenv("PRACTICE_EXAM_MODEL", "gpt-4o"),
-        temperature=0,
+        model=os.getenv("PRACTICE_EXAM_MODEL", "gpt-6-luna"),
+        reasoning_effort="none",
         api_key=os.getenv("OPENAI_API_KEY"),
+        base_url=os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1/"),
         timeout=90,
         max_retries=1,
     )

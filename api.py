@@ -401,7 +401,9 @@ async def process_pdf(
                         WHERE c.graphId = $gid AND c.isCenter = true
                         WITH c LIMIT 1
                         MATCH (n)
-                        WHERE n.graphId = $gid AND n <> c AND NOT (c)-[*..15]-(n)
+                        WHERE n.graphId = $gid AND n <> c
+                        OPTIONAL MATCH p = shortestPath((c)-[*..15]-(n))
+                        WITH n, p WHERE p IS NULL
                         RETURN count(n) AS orphanCount
                     }
                     RETURN centerCount, orphanCount
@@ -1274,14 +1276,13 @@ async def generate_practice_exam_endpoint(
     if practice_exam.size is not None and practice_exam.size > 10 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Sample PDF must be at most 10 MB")
     try:
-        content = await parse_uploaded_pdf(practice_exam)
+        content = await parse_uploaded_pdf(practice_exam, include_page_images=True)
         loop = asyncio.get_running_loop()
         graph = await loop.run_in_executor(None, showGraph, graph_id)
         if not graph.get("nodes"):
             raise HTTPException(status_code=404, detail="Study graph not found")
-        result = await loop.run_in_executor(
-            None, generate_practice_exam, graph, "\n\n".join(content["text"])
-        )
+        result = await loop.run_in_executor(None, generate_practice_exam,
+            graph, "\n\n".join(content["text"]), content.get('page_images'))
         return JSONResponse({"status": "success", **result})
     except HTTPException:
         raise

@@ -121,3 +121,64 @@ def test_verify_unsafe_code_is_an_error_not_a_crash():
     llm = _FakeLLM(True, "import os\nanswer = 1")
     result = verify_answer("What is 1?", "1", llm=llm)
     assert result.status == "error" and "rejected" in result.detail
+
+
+def test_symbolic_computations_are_available_to_generation():
+    result = run_code("from sympy import MatrixSymbol, Identity\nA = MatrixSymbol('A', 2, 2)\nanswer = (A*Identity(2) - A).doit()")
+    assert result.ok and result.answer == '0'
+    assert not run_code("from sympy import MatrixSymbol\nanswer = MatrixSymbol('A', '2', 2)").ok
+
+
+def test_final_expression_is_returned_without_relaxing_restrictions():
+    result = run_code('x = 6\nx * 7')
+    assert result.ok and result.numeric == 42
+    assert not run_code('import os\nos.getcwd()').ok
+    assert not run_code('x = (').ok
+
+
+def test_structured_question_renders_checked_values_without_truncation():
+    code = """from fractions import Fraction
+mass, volume = 12, 3
+concentration = Fraction(mass, volume)
+assert concentration * volume == mass
+answer = {'stem': f'{mass} g in {volume} L',
+          'part': {'prompt': 'Concentration?', 'answer': f'{concentration} g/L'},
+          'explanation': 'long explanation'}
+""".replace("'long explanation'", repr('Work. ' * 200))
+    result = run_code(code, structured=True)
+    assert result.ok
+    assert result.value['stem'] == '12 g in 3 L'
+    assert result.value['part']['answer'] == '4 g/L'
+    assert len(result.value['explanation']) > 500
+
+
+@pytest.mark.parametrize('code', [
+    "text = 'question'\nanswer = {'prompt': text}",
+    "answer = {'prompt': 'question'}\nanswer = answer",
+    "answer = {'prompt': 'question'}\nprint(answer)",
+    "import sympy\nanswer = {'prompt': sympy.Matrix(['1+1'])}",
+    "import sympy\nanswer = {'prompt': sympy.Matrix([f'{1+1}'])}",
+])
+def test_output_text_cannot_be_reused_as_executable_input(code):
+    assert not run_code(code, structured=True).ok
+
+
+def test_failed_check_does_not_return_structured_question():
+    result = run_code("product = 6 * 7\nassert product == 43\nanswer = {'prompt': 'What is 6 times 7?', 'answer': '43'}",
+                      structured=True)
+    assert not result.ok and result.value is None
+    assert 'line 2' in result.error and 'product=42' in result.error
+
+
+def test_structured_math_requires_raw_output_strings():
+    # Ordinary Python strings silently consume matrix row separators and \ne.
+    result = run_code(r'answer = {"prompt": "\\begin{pmatrix}1&2\\3&4\\end{pmatrix}", "explanation": "1\ne0"}', structured=True)
+    assert not result.ok and 'raw strings' in result.error
+    result = run_code(r'answer = {"prompt": r"\begin{pmatrix}1&2\\3&4\end{pmatrix}", "explanation": r"1\ne0"}', structured=True)
+    assert result.ok and r'1&2\\3&4' in result.value['prompt']
+    assert result.value['explanation'] == r'1\ne0'
+
+
+def test_structured_plain_text_can_escape_quotes_and_newlines():
+    result = run_code(r"answer = {'prompt': 'Explain why it isn\'t true.\nGive a reason.'}", structured=True)
+    assert result.ok and result.value['prompt'] == "Explain why it isn't true.\nGive a reason."

@@ -27,6 +27,14 @@ class EndpointTests(unittest.TestCase):
         self.assertIn('Time: 50 minutes', text)
         self.assertIn('Part I', text)
 
+    def test_sample_pdf_page_images_are_available_for_matrix_layout(self):
+        fixture = Path(__file__).parent / 'fixtures/practice_exam/chem_practice_exam.pdf'
+        with fixture.open('rb') as stream:
+            content = asyncio.run(parse_uploaded_pdf(UploadFile(filename='sample.pdf', file=stream), include_page_images=True))
+        self.assertEqual(len(content['page_images']), 1)
+        self.assertTrue(content['text'][0].startswith('PDF PAGE 1\n'))
+        self.assertTrue(content['page_images'][0].startswith('data:image/png;base64,'))
+
     def test_token_fails_closed(self):
         with patch.dict(os.environ, {'PRACTICE_EXAM_SERVICE_TOKEN': ''}):
             with self.assertRaises(HTTPException) as raised: api.require_exam_service('any')
@@ -45,7 +53,7 @@ class EndpointTests(unittest.TestCase):
             response = asyncio.run(api.generate_practice_exam_endpoint('owned-graph', upload))
         self.assertEqual(response.status_code, 200)
         fetch.assert_called_once_with('owned-graph')
-        generate.assert_called_once_with(graph(), 'sample')
+        generate.assert_called_once_with(graph(), 'sample', None)
 
     def test_missing_graph_is_404_and_non_pdf_is_400(self):
         with self.assertRaises(HTTPException) as raised:

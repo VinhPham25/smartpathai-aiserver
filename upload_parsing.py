@@ -1,5 +1,6 @@
 """Safe temporary parsing for uploaded sample exam PDFs."""
 import asyncio
+import base64
 import os
 import shutil
 import tempfile
@@ -7,7 +8,7 @@ from fastapi import UploadFile
 from pdfparser import PDFParser
 
 
-async def parse_uploaded_pdf(file: UploadFile) -> dict:
+async def parse_uploaded_pdf(file: UploadFile, include_page_images=False) -> dict:
     # Caller-controlled names never become filesystem paths.
     with tempfile.TemporaryDirectory(prefix="practice-exam-") as directory:
         path = os.path.join(directory, "sample.pdf")
@@ -16,5 +17,16 @@ async def parse_uploaded_pdf(file: UploadFile) -> dict:
             with open(path, "wb") as buffer:
                 shutil.copyfileobj(file.file, buffer)
             # Exam titles, instructions and shared stems often sit in page margins.
-            return PDFParser(path, header_height=0, footer_height=0).extract_content()
+            content = PDFParser(path, header_height=0, footer_height=0).extract_content()
+            if include_page_images:
+                import fitz
+                with fitz.open(path) as pdf:
+                    if len(pdf) > 40:
+                        raise ValueError('Sample exam exceeds 40 pages; split it before uploading')
+                    content['text'] = [f'PDF PAGE {page.number + 1}\n{page.get_text()}' for page in pdf]
+                    content['page_images'] = [
+                        'data:image/png;base64,' + base64.b64encode(
+                            page.get_pixmap(matrix=fitz.Matrix(3, 3)).tobytes('png')).decode()
+                        for page in pdf]
+            return content
         return await asyncio.get_running_loop().run_in_executor(None, parse)
