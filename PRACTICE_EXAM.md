@@ -5,8 +5,13 @@ The existing Neo4j study graph supplies the material for new questions. Users up
 the sample PDF; their notes are already in the graph.
 
 Generation extracts the source structure, maps each question to graph concepts, then
-creates each parent question and its dependent parts in one tool-enabled session. The
-model writes code that constructs givens, checks the solutions and returns the completed
+creates each parent question and its dependent parts in one session. During detailed extraction,
+the model sets `requires_sandbox` per parent question. Any part needing numerical or symbolic
+computation, or verification of generated constraints/givens, makes the entire question use
+the sandbox. Purely conceptual or textual tasks use strict structured output directly.
+This is task-based: conceptual science can skip Python, while quantitative history can need it.
+Missing flags default to true; uncertain classifications should also be true.
+For sandbox questions the model writes code that constructs givens, checks the solutions and returns the completed
 question dictionary from the restricted Python sandbox. The server saves that dictionary
 directly without a subsequent model rewrite. There is no separate model review or
 post-generation answer checker. Schema, choices, dependencies and points are validated
@@ -25,14 +30,45 @@ returns feedback within that same session. See
 `ANSWER_SANDBOX.md` for the execution contract. Correct source interpretation and reasoning
 still depend on the model; executing code does not guarantee a correct question.
 
-Independent source extractions and parent-question generation sessions are queued together through a shared four-worker pool per AI
-server process, including across simultaneous exam requests. Results retain source order;
+Independent source extractions and sandbox generation sessions use a shared pool per AI
+server process, including across simultaneous exam requests. Its limit is configured by
+`PRACTICE_EXAM_SANDBOX_CONCURRENCY` (default **4**). Non-sandbox generation uses a separate
+shared pool configured by `PRACTICE_EXAM_TEXT_CONCURRENCY` (default **8**). Each setting accepts
+an integer from 1 to 16, read at process startup; restart the server after changing it.
+Mixed generation can therefore run up to the sum of both limits (12 by default).
+Each additional server process has its own pools; account for that when sizing provider load.
+Results retain source order;
 dependent parts and execution retries stay in one worker. Invalid content affects only its
 question. Provider/network failures still fail the request and cancel queued work; already
 running calls finish. Layout inventory precedes parallel extraction; concept mapping then
-precedes parallel generation. The two phases share the same worker limit.
-These are ordinary concurrent requests, not the provider Batch API. Each question gets a
+precedes parallel generation. Extraction uses the sandbox pool limit regardless of subject.
+These settings control concurrent parent-question sessions, not questions packed into one
+prompt or the provider Batch API. Each question gets a
 compact list of other question topics instead of the text of all previously generated items.
+
+### Comparing concurrency limits
+
+Keep sandbox concurrency at 4 until live measurements justify raising it. The higher text
+default is an initial tuning value, not a demonstrated throughput guarantee. Increasing
+concurrency can hit provider rate limits even when Python execution is inexpensive.
+
+With dependencies and API credentials already supplied privately in the environment, run:
+
+```bash
+python scripts/benchmark_practice_exam_batching.py --configs 4:4 6:6 4:8 --repeats 3
+```
+
+This makes paid model calls using public synthetic math, conceptual science and history
+exams with eight standalone questions each. It reads no database and prints JSON metrics
+only. Use `--cases math` or `--cases science history` for narrower comparisons. Each row
+reports elapsed seconds, time per valid question, valid/invalid counts, sandbox calls,
+execution failures, retries and sandbox-classification mismatches. A retry means any
+execution after the first in a question, including exploratory calls. Compare identical
+cases across configurations and repeat runs; check the recovered question count is eight.
+Timing includes layout extraction and graph mapping. An `error_type` row stops the benchmark;
+it is a failed request, not a performance result. Do not tune defaults from failed requests.
+The tiny fixtures exercise scheduling and routing; also test representative multipart exams
+and review generated answers before drawing conclusions about production quality.
 
 The sample wording remains available as a reference. The generation prompt requires fresh
 wording and substantive changes to givens/scenarios, preserving assessed skills and difficulty;

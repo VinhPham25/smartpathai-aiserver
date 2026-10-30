@@ -1,7 +1,11 @@
 # Answer key sandbox
 
 Practice exam generation exposes `run_code` from `answer_sandbox.py` as the `execute_python`
-tool. The generator can compute proposed answers and check constraints while constructing a
+tool for questions whose extracted blueprint has `requires_sandbox=true` (the fallback for
+missing flags). Purely conceptual/textual questions classified false use structured output
+without this tool. A mixed parent question uses the sandbox if any part needs computation.
+See `PRACTICE_EXAM.md` for routing and concurrency configuration.
+The generator can compute proposed answers and check constraints while constructing a
 question, inspect execution errors and correct its work before submitting the final content.
 There is no separate review model or key-translation stage.
 
