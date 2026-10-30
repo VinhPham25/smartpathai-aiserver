@@ -84,6 +84,24 @@ def test_matches(computed, key, expected):
     assert any(matches(computed, n) for n in numbers_in_key(key)) is expected
 
 
+# Real keys from the practice exam eval that were misread before LaTeX normalization.
+@pytest.mark.parametrize("computed, key, expected", [
+    (1.6, r"\(\frac{8}{5}\) ft/s upward", True),
+    (3.5, r"\(\frac{7}{2}\)", True),
+    (0.375, r"\(\frac{3}{8}\)", True),
+    (5 / 13, r"\(\frac{5}{13}\)", True),
+    (-1.6, r"The top's height is changing at \(- \frac{8}{5}\,\text{ft/s}\)", True),
+    (-0.2, r"\(- \frac{1}{5}\,\text{rad/s}\) (the angle is decreasing).", True),
+    (-0.75, r"\(-\$0.75\) per play", True),
+    (0.815, r"Approximately \(81.5\%\).", True),
+    (0.75, r"\(-\$0.75\) per play", False),          # sign matters
+    (8.0, r"\(\frac{8}{5}\)", False),               # a fraction is one number, not 8 and 5
+    (1.6, r"\(\dfrac{16}{10}\)", True),
+])
+def test_matches_latex_keys(computed, key, expected):
+    assert any(matches(computed, n) for n in numbers_in_key(key)) is expected
+
+
 # --- verify_answer with a fake model ----------------------------------------------------
 
 
@@ -189,6 +207,14 @@ def test_raw_fstrings_with_latex_are_accepted():
     assert result.ok, result.error
     assert result.value['prompt'] == r'Find \(\frac{d}{dx} 5x^3\).'
     assert result.value['choices'] == [r'\(15 x^{2}\)', r'\(x\)', r'\(2\)']
+
+
+def test_unicode_math_symbols_survive_the_subprocess():
+    # Regression: on Windows the child's stdin was encoded as cp1252, so code containing
+    # − or √ crashed with a 'charmap' error and the question failed to generate.
+    result = run_code('answer = {"prompt": r"Is \\(√4 − 1 = 1\\)? ≤ ≥ π"}', structured=True)
+    assert result.ok, result.error
+    assert result.value["prompt"] == r"Is \(√4 − 1 = 1\)? ≤ ≥ π"
 
 
 def test_non_raw_fstrings_with_latex_are_still_rejected():

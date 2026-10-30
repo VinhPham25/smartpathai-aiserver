@@ -179,7 +179,7 @@ _CHILD = r"""
 import builtins, json, sys
 ALLOWED = set(json.loads(sys.argv[1]))
 SAFE = json.loads(sys.argv[2])
-code = sys.stdin.read()
+code = sys.stdin.buffer.read().decode('utf-8')  # -I ignores PYTHONIOENCODING; don't use the locale codec
 real_import = builtins.__import__
 def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
     if level != 0 or name.split('.')[0] not in ALLOWED:
@@ -253,7 +253,7 @@ def run_code(code: str, timeout: float = TIMEOUT_SECONDS, *, structured: bool = 
                 [sys.executable, "-I", "-c", _CHILD,
                  json.dumps(sorted(ALLOWED_MODULES)), json.dumps(SAFE_BUILTINS),
                  'structured' if structured else 'scalar'],
-                input=code, capture_output=True, text=True, timeout=timeout,
+                input=code, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
                 cwd=workdir, env=child_env,
             )
         except subprocess.TimeoutExpired:
@@ -290,14 +290,32 @@ class KeyNumber:
     tolerance: float  # half a unit in the last printed decimal place
 
 
+_LATEX_FRAC = re.compile(r"\\[dt]?frac\s*\{\s*([-−]?[\d.,]+)\s*\}\s*\{\s*([-−]?[\d.,]+)\s*\}")
+_LATEX_TEXT = re.compile(r"\\(?:text|mathrm|textbf|mathbf|operatorname)\s*\{([^{}]*)\}")
+
+
+def _plain_key(key: str) -> str:
+    """Strip the LaTeX that generated keys use so numbers read the way a person reads them."""
+    s = key.replace("−", "-")
+    s = _LATEX_FRAC.sub(r"\1/\2", s)                     # \frac{8}{5} -> 8/5
+    s = _LATEX_TEXT.sub(r" \1 ", s)                       # \text{ft/s} -> ft/s
+    s = re.sub(r"\\[,;:! ]|\\quad|\\qquad", " ", s)       # LaTeX spacing
+    s = s.replace(r"\%", "%").replace(r"\$", "").replace("$", "")
+    s = re.sub(r"\\(?:left|right)\b", "", s)
+    s = re.sub(r"\\[()\[\]]", " ", s)                     # \( \) \[ \] delimiters
+    s = re.sub(r"-\s+(?=[\d.])", "-", s)                  # "- 8/5" -> "-8/5"
+    return s
+
+
 def numbers_in_key(key: str) -> List[KeyNumber]:
     """Pull every number out of an answer key, with the precision it was written to.
 
     Handles 72, 1,628.89, 0.34, 1/6, 6.022 x 10^23, 1.2e5 and 12.5%. A percentage
     yields both 12.5 and 0.125, since either form is a reasonable computed answer.
+    LaTeX keys (\\frac{8}{5}, -\\$0.75, 81.5\\%) are normalized to plain text first.
     """
     found = []
-    for m in _NUMBER_RE.finditer(key.replace("−", "-")):
+    for m in _NUMBER_RE.finditer(_plain_key(key)):
         raw = m.group("num").replace(",", "")
         try:
             value = float(raw)
