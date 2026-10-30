@@ -2163,6 +2163,12 @@ def generate_langchain_questions(
                 logger.warning("No nodes found in graph")
                 return []
 
+            # question_type is reassigned to each question's type inside the loop, so keep the
+            # requested type separately; otherwise "mixed" locks onto whatever question 1 was.
+            requested_type = question_type
+            # Different nodes about the same idea often produce the same question; skip repeats.
+            seen_questions = set()
+
             while len(questions) < num_questions and attempts < max_attempts:
                 attempts += 1
 
@@ -2201,9 +2207,9 @@ def generate_langchain_questions(
 
                 # Select question type and difficulty
                 # If question_type is specified, use it; otherwise ensure balanced mix
-                if question_type and question_type in ["mcq", "tf", "open_ended"]:
+                if requested_type and requested_type in ["mcq", "tf", "open_ended"]:
                     # Use specified question type, randomize difficulty
-                    selected_type = question_type
+                    selected_type = requested_type
                     difficulty = random.choice(["basic", "medium", "complex"])
                     logger.debug(f"Using specified question type: {selected_type}")
                 else:
@@ -2422,6 +2428,13 @@ def generate_langchain_questions(
                                     }}
                                     """
                 else:  # tf
+                    # Models write true statements far more often; pick the answer here so quizzes are ~50/50.
+                    tf_answer = random.choice(["T", "F"])
+                    tf_rule = (
+                        "The statement MUST be TRUE according to the content (correct_answer \"T\")"
+                        if tf_answer == "T"
+                        else "The statement MUST be FALSE: change one key fact from the content so it is clearly wrong (correct_answer \"F\")"
+                    )
                     template = """Generate ONE true/false question based on this academic content.
 
                                 Content:
@@ -2429,7 +2442,8 @@ def generate_langchain_questions(
 
                                 Difficulty: BASIC - Test fundamental understanding
                                 Requirements:
-                                - Clear, unambiguous statement
+                                - __TF_RULE__
+                                - Clear, unambiguous statement""".replace("__TF_RULE__", tf_rule) + """
                                 - Target specific concepts from the content
                                 - Test basic recall and comprehension
                                 - One-sentence explanation of the correct answer
@@ -2490,6 +2504,14 @@ def generate_langchain_questions(
                         # Open-ended questions don't need formatting, just use as-is
                         pass
 
+                    question_key = re.sub(r"[^a-z0-9]+", " ", q["question"].lower()).strip()
+                    if question_key in seen_questions:
+                        logger.info(f"Skipping duplicate question: {q['question'][:80]}")
+                        if not requested_type:
+                            question_types_used[question_type] -= 1  # free the slot in the mix
+                        continue
+                    seen_questions.add(question_key)
+
                     # Get the concept_id for confidence tracking
                     # This is either the topicID (for Topic nodes) or elementId (for other nodes)
                     concept_id = topic_data.get("concept_id")
@@ -2507,6 +2529,7 @@ def generate_langchain_questions(
                             ),  # May be None for non-topic nodes
                             "conceptId": concept_id,  # Use for confidence tracking
                             "concept_id": concept_id,  # Alternative field name
+                            "concept_name": node_name,  # Saved with progress so it can always be labeled
                             "node_type": topic_data.get(
                                 "node_type"
                             ),  # Include node type for frontend

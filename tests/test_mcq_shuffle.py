@@ -32,8 +32,10 @@ def _generate(monkeypatch, n):
         "context": "ctx", "node_name": "Mitochondria", "node_identifier": "Mitochondria",
         "node_type": "Concept", "confidence_score": 0.5, "concept_id": "c1",
     })
+    # Vary the wording each call: the generator now skips repeated questions
+    counter = iter(range(10_000))
     monkeypatch.setattr(helpers, "ChatOpenAI", lambda **k: SimpleNamespace(
-        invoke=lambda msgs: SimpleNamespace(content=FAKE_MCQ)))
+        invoke=lambda msgs: SimpleNamespace(content=FAKE_MCQ.replace("produces ATP?", f"produces ATP ({next(counter)})?"))))
     return helpers.generate_langchain_questions("g1", num_questions=n, question_type="mcq")
 
 
