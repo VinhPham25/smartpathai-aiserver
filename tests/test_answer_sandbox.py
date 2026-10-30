@@ -179,6 +179,23 @@ def test_structured_math_requires_raw_output_strings():
     assert result.value['explanation'] == r'1\ne0'
 
 
+def test_raw_fstrings_with_latex_are_accepted():
+    # Regression: on Python 3.12+ the text parts of an f-string report only their own
+    # source span, so the check missed the rf prefix and rejected every LaTeX f-string.
+    code = ('import sympy\nx = sympy.symbols("x")\nd = sympy.diff(5*x**3, x)\n'
+            'answer = {"prompt": rf"Find \\(\\frac{{d}}{{dx}} 5x^3\\).", '
+            '"choices": [rf"\\({sympy.latex(d)}\\)", Rf"\\(x\\)", fr"\\({2}\\)"]}')
+    result = run_code(code, structured=True)
+    assert result.ok, result.error
+    assert result.value['prompt'] == r'Find \(\frac{d}{dx} 5x^3\).'
+    assert result.value['choices'] == [r'\(15 x^{2}\)', r'\(x\)', r'\(2\)']
+
+
+def test_non_raw_fstrings_with_latex_are_still_rejected():
+    result = run_code('x = 2\nanswer = {"prompt": f"\\\\(x={x}\\\\)"}', structured=True)
+    assert not result.ok and 'raw strings' in result.error
+
+
 def test_structured_plain_text_can_escape_quotes_and_newlines():
     result = run_code(r"answer = {'prompt': 'Explain why it isn\'t true.\nGive a reason.'}", structured=True)
     assert result.ok and result.value['prompt'] == "Explain why it isn't true.\nGive a reason."

@@ -90,9 +90,12 @@ def check_code(code: str, *, structured: bool = False) -> None:
     output_strings = set()
     # Text is allowed only in the final output tree, never as input to math APIs
     # (several SymPy APIs evaluate strings). Nothing may execute after this assignment.
-    def allow_output_text(node):
+    def allow_output_text(node, enclosing_literal=None):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            literal = ast.get_source_segment(code, node) or ''
+            # Text inside an f-string must be judged by the f-string's own prefix: on
+            # Python 3.12+ (PEP 701) a part's source segment is only the text between the
+            # braces, so it never shows the r/rf prefix and raw f-strings were rejected.
+            literal = enclosing_literal or ast.get_source_segment(code, node) or ''
             if '\\' in node.value and literal.lstrip('fFuUbB')[:1].lower() != 'r':
                 raise UnsafeCode(f'line {node.lineno}: output containing backslashes must use raw strings (r or rf) to preserve LaTeX')
             allowed_strings.add(id(node))
@@ -104,11 +107,12 @@ def check_code(code: str, *, structured: bool = False) -> None:
                 allow_output_text(item)
         elif isinstance(node, ast.JoinedStr):
             output_strings.add(id(node))
+            literal = enclosing_literal or ast.get_source_segment(code, node) or ''
             for item in node.values:
                 if isinstance(item, ast.FormattedValue):
-                    allow_output_text(item.format_spec)
+                    allow_output_text(item.format_spec, literal)
                 else:
-                    allow_output_text(item)
+                    allow_output_text(item, literal)
 
     if structured and tree.body and isinstance(tree.body[-1], ast.Assign):
         final = tree.body[-1]
