@@ -255,6 +255,8 @@ class PracticeExamTests(unittest.TestCase):
         with patch.object(pe, 'extract_exam_format', return_value=b), \
              patch.object(pe, '_map_questions', return_value={q.id: ['n1'] for q in slots}), \
              patch.object(pe, '_generate_question', side_effect=generate), \
+             ThreadPoolExecutor(max_workers=4) as pool, \
+             patch.object(pe, '_GENERATION_POOL', pool), \
              ThreadPoolExecutor(max_workers=2) as requests:
             pending = [requests.submit(pe.generate_practice_exam, graph(), 'Sample') for _ in range(2)]
             try:
