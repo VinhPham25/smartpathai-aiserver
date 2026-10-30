@@ -1,0 +1,15 @@
+ISYE 2027 Probability - Quiz 1 (Practice)
+Time: 20 minutes.
+
+Part 1 - Multiple Choice (2 points each)
+1. What is the median of 3, 9, 4, 7, 1?
+   a) 3   b) 4   c) 4.8   d) 7
+2. A fair six-sided die is rolled once. What is the probability of rolling a number greater than 4?
+   a) 1/6   b) 1/3   c) 1/2   d) 2/3
+
+Part 2 - True/False (2 points)
+3. True or False: If a fair coin lands heads five times in a row, the next flip is more likely to be tails.
+
+Part 3 - Short Answer (3 points each)
+4. Find the mean of the data set 12, 15, 18, 21, 24.
+5. A bag has 4 red and 6 blue marbles. One marble is drawn at random. What is the probability it is red?

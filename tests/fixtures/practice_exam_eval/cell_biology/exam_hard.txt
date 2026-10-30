@@ -1,0 +1,19 @@
+BIOL 1107 Principles of Biology - Midterm 1 (Practice)
+Time: 75 minutes. Answer in complete sentences where asked.
+
+1. (9 points) A researcher places red blood cells in three beakers: A contains 0.9% NaCl (isotonic), B contains distilled water, and C contains 5% NaCl.
+   (a) (3 points) Predict what happens to the cells in beaker B and explain why.
+   (b) (3 points) Predict what happens to the cells in beaker C and explain why.
+   (c) (3 points) If plant cells were placed in beaker B instead, how would the result differ? Explain.
+
+2. (6 points) Trace the path of a digestive enzyme from its synthesis to its secretion from a pancreatic cell, naming each organelle and its role.
+
+3. (5 points) A poison blocks the electron transport chain. Explain why the cell's ATP production drops sharply even though glycolysis can still occur.
+
+4. (4 points) Select ALL processes that require the cell to spend ATP directly.
+   a) The sodium-potassium pump
+   b) Diffusion of O2 into the cell
+   c) Osmosis
+   d) Moving a substance against its concentration gradient
+
+5. (6 points) Explain how a mutation that disables a cell-cycle checkpoint could lead to cancer.
