@@ -291,15 +291,23 @@ class KeyNumber:
 
 
 _LATEX_FRAC = re.compile(r"\\[dt]?frac\s*\{\s*([-−]?[\d.,]+)\s*\}\s*\{\s*([-−]?[\d.,]+)\s*\}")
+_LATEX_MIXED_FRAC = re.compile(
+    r"(?<![\w.,])(-?\d[\d,]*)\s*\\[dt]?frac\s*\{\s*(\d[\d,]*)\s*\}\s*\{\s*(\d[\d,]*)\s*\}")
 _LATEX_TEXT = re.compile(r"\\(?:text|mathrm|textbf|mathbf|operatorname)\s*\{([^{}]*)\}")
 
 
 def _plain_key(key: str) -> str:
     """Strip the LaTeX that generated keys use so numbers read the way a person reads them."""
+    def mixed_fraction(match):
+        whole, numerator, denominator = (int(value.replace(",", "")) for value in match.groups())
+        sign = -1 if match.group(1).startswith("-") else 1
+        return f"{sign * (abs(whole) * denominator + numerator)}/{denominator}"
+
     s = key.replace("−", "-")
+    s = re.sub(r"\\[,;:! ]|\\quad|\\qquad", " ", s)       # LaTeX spacing
+    s = _LATEX_MIXED_FRAC.sub(mixed_fraction, s)           # 1\frac{1}{2} -> 3/2
     s = _LATEX_FRAC.sub(r"\1/\2", s)                     # \frac{8}{5} -> 8/5
     s = _LATEX_TEXT.sub(r" \1 ", s)                       # \text{ft/s} -> ft/s
-    s = re.sub(r"\\[,;:! ]|\\quad|\\qquad", " ", s)       # LaTeX spacing
     s = s.replace(r"\%", "%").replace(r"\$", "").replace("$", "")
     s = re.sub(r"\\(?:left|right)\b", "", s)
     s = re.sub(r"\\[()\[\]]", " ", s)                     # \( \) \[ \] delimiters
@@ -312,7 +320,7 @@ def numbers_in_key(key: str) -> List[KeyNumber]:
 
     Handles 72, 1,628.89, 0.34, 1/6, 6.022 x 10^23, 1.2e5 and 12.5%. A percentage
     yields both 12.5 and 0.125, since either form is a reasonable computed answer.
-    LaTeX keys (\\frac{8}{5}, -\\$0.75, 81.5\\%) are normalized to plain text first.
+    LaTeX keys (\\frac{8}{5}, 1\\frac{1}{2}, -\\$0.75, 81.5\\%) are normalized first.
     """
     found = []
     for m in _NUMBER_RE.finditer(_plain_key(key)):

@@ -102,6 +102,24 @@ def test_matches_latex_keys(computed, key, expected):
     assert any(matches(computed, n) for n in numbers_in_key(key)) is expected
 
 
+@pytest.mark.parametrize("key, expected", [
+    (r"1\frac{1}{2}", 1.5),
+    (r"1 \frac{1}{2}", 1.5),
+    (r"\(1\,\frac{1}{2}\)", 1.5),
+    (r"2\dfrac{3}{4}", 2.75),
+    (r"2\tfrac{3}{4}", 2.75),
+    (r"-1\frac{1}{2}", -1.5),
+    (r"−1\frac{1}{2}", -1.5),
+    (r"- 1\frac{1}{2}", -1.5),
+    (r"1,234\frac{1}{2}", 1234.5),
+])
+def test_mixed_latex_numbers_are_one_exact_value(key, expected):
+    numbers = numbers_in_key(key)
+    assert len(numbers) == 1
+    assert numbers[0].value == pytest.approx(expected)
+    assert numbers[0].tolerance == 1e-9
+
+
 # --- verify_answer with a fake model ----------------------------------------------------
 
 
@@ -122,6 +140,12 @@ class _FakeLLM:
 def test_verify_match():
     llm = _FakeLLM(True, "answer = 2*6*6")
     assert verify_answer("Area of a 6 by 12 rectangle?", "72 (SENTINEL)", llm=llm).status == "match"
+
+
+def test_mixed_latex_number_does_not_validate_concatenated_digits():
+    result = verify_answer("What is three halves?", r"1\frac{1}{2}",
+                           llm=_FakeLLM(True, "answer = 5.5"))
+    assert result.status == "mismatch"
 
 
 def test_verify_mismatch_reports_computed_value():

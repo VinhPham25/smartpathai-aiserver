@@ -274,16 +274,22 @@ def judge_against_source(source: str, generated: str, seed: int) -> dict:
 
 
 def embed(texts: List[str]) -> List[List[float]]:
-    import openai
+    from openai import OpenAI
     # Failed questions have no text; embed a placeholder (their pairs are skipped anyway).
     texts = [t if t.strip() else "(no question generated)" for t in texts]
-    response = openai.embeddings.create(input=texts, model="text-embedding-3-small")
+    with OpenAI(api_key=os.getenv("OPENAI_API_KEY"),
+                base_url=os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1/")) as client:
+        response = client.embeddings.create(input=texts, model="text-embedding-3-small")
     return [d.embedding for d in response.data]
 
 
 def check_key(question: dict, part: dict) -> dict:
     from answer_sandbox import verify_answer
-    text = f"{question.get('stem') or ''}\n{part['prompt']}".strip()
+    # Earlier parts can introduce givens needed here; include their prompts, never their keys.
+    context_parts = question["parts"][:question["parts"].index(part) + 1]
+    text = question_text({"stem": question.get("stem"), "parts": context_parts})
+    if len(context_parts) > 1:
+        text = "Solve only the final part; earlier parts provide context.\n" + text
     result = verify_answer(text, part["answer"])
     return {"status": result.status, "computed": result.computed, "key": part["answer"][:200],
             "detail": result.detail}
