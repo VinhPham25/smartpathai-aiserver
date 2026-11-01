@@ -90,9 +90,12 @@ def check_code(code: str, *, structured: bool = False) -> None:
     output_strings = set()
     # Text is allowed only in the final output tree, never as input to math APIs
     # (several SymPy APIs evaluate strings). Nothing may execute after this assignment.
-    def allow_output_text(node):
+    def allow_output_text(node, enclosing_literal=None):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            literal = ast.get_source_segment(code, node) or ''
+            # Text inside an f-string must be judged by the f-string's own prefix: on
+            # Python 3.12+ (PEP 701) a part's source segment is only the text between the
+            # braces, so it never shows the r/rf prefix and raw f-strings were rejected.
+            literal = enclosing_literal or ast.get_source_segment(code, node) or ''
             if '\\' in node.value and literal.lstrip('fFuUbB')[:1].lower() != 'r':
                 raise UnsafeCode(f'line {node.lineno}: output containing backslashes must use raw strings (r or rf) to preserve LaTeX')
             allowed_strings.add(id(node))
@@ -104,11 +107,12 @@ def check_code(code: str, *, structured: bool = False) -> None:
                 allow_output_text(item)
         elif isinstance(node, ast.JoinedStr):
             output_strings.add(id(node))
+            literal = enclosing_literal or ast.get_source_segment(code, node) or ''
             for item in node.values:
                 if isinstance(item, ast.FormattedValue):
-                    allow_output_text(item.format_spec)
+                    allow_output_text(item.format_spec, literal)
                 else:
-                    allow_output_text(item)
+                    allow_output_text(item, literal)
 
     if structured and tree.body and isinstance(tree.body[-1], ast.Assign):
         final = tree.body[-1]
@@ -175,7 +179,7 @@ _CHILD = r"""
 import builtins, json, sys
 ALLOWED = set(json.loads(sys.argv[1]))
 SAFE = json.loads(sys.argv[2])
-code = sys.stdin.read()
+code = sys.stdin.buffer.read().decode('utf-8')  # -I ignores PYTHONIOENCODING; don't use the locale codec
 real_import = builtins.__import__
 def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
     if level != 0 or name.split('.')[0] not in ALLOWED:
@@ -249,7 +253,7 @@ def run_code(code: str, timeout: float = TIMEOUT_SECONDS, *, structured: bool = 
                 [sys.executable, "-I", "-c", _CHILD,
                  json.dumps(sorted(ALLOWED_MODULES)), json.dumps(SAFE_BUILTINS),
                  'structured' if structured else 'scalar'],
-                input=code, capture_output=True, text=True, timeout=timeout,
+                input=code, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
                 cwd=workdir, env=child_env,
             )
         except subprocess.TimeoutExpired:
@@ -286,14 +290,40 @@ class KeyNumber:
     tolerance: float  # half a unit in the last printed decimal place
 
 
+_LATEX_FRAC = re.compile(r"\\[dt]?frac\s*\{\s*([-−]?[\d.,]+)\s*\}\s*\{\s*([-−]?[\d.,]+)\s*\}")
+_LATEX_MIXED_FRAC = re.compile(
+    r"(?<![\w.,])(-?\d[\d,]*)\s*\\[dt]?frac\s*\{\s*(\d[\d,]*)\s*\}\s*\{\s*(\d[\d,]*)\s*\}")
+_LATEX_TEXT = re.compile(r"\\(?:text|mathrm|textbf|mathbf|operatorname)\s*\{([^{}]*)\}")
+
+
+def _plain_key(key: str) -> str:
+    """Strip the LaTeX that generated keys use so numbers read the way a person reads them."""
+    def mixed_fraction(match):
+        whole, numerator, denominator = (int(value.replace(",", "")) for value in match.groups())
+        sign = -1 if match.group(1).startswith("-") else 1
+        return f"{sign * (abs(whole) * denominator + numerator)}/{denominator}"
+
+    s = key.replace("−", "-")
+    s = re.sub(r"\\[,;:! ]|\\quad|\\qquad", " ", s)       # LaTeX spacing
+    s = _LATEX_MIXED_FRAC.sub(mixed_fraction, s)           # 1\frac{1}{2} -> 3/2
+    s = _LATEX_FRAC.sub(r"\1/\2", s)                     # \frac{8}{5} -> 8/5
+    s = _LATEX_TEXT.sub(r" \1 ", s)                       # \text{ft/s} -> ft/s
+    s = s.replace(r"\%", "%").replace(r"\$", "").replace("$", "")
+    s = re.sub(r"\\(?:left|right)\b", "", s)
+    s = re.sub(r"\\[()\[\]]", " ", s)                     # \( \) \[ \] delimiters
+    s = re.sub(r"-\s+(?=[\d.])", "-", s)                  # "- 8/5" -> "-8/5"
+    return s
+
+
 def numbers_in_key(key: str) -> List[KeyNumber]:
     """Pull every number out of an answer key, with the precision it was written to.
 
     Handles 72, 1,628.89, 0.34, 1/6, 6.022 x 10^23, 1.2e5 and 12.5%. A percentage
     yields both 12.5 and 0.125, since either form is a reasonable computed answer.
+    LaTeX keys (\\frac{8}{5}, 1\\frac{1}{2}, -\\$0.75, 81.5\\%) are normalized first.
     """
     found = []
-    for m in _NUMBER_RE.finditer(key.replace("−", "-")):
+    for m in _NUMBER_RE.finditer(_plain_key(key)):
         raw = m.group("num").replace(",", "")
         try:
             value = float(raw)

@@ -84,6 +84,42 @@ def test_matches(computed, key, expected):
     assert any(matches(computed, n) for n in numbers_in_key(key)) is expected
 
 
+# Real keys from the practice exam eval that were misread before LaTeX normalization.
+@pytest.mark.parametrize("computed, key, expected", [
+    (1.6, r"\(\frac{8}{5}\) ft/s upward", True),
+    (3.5, r"\(\frac{7}{2}\)", True),
+    (0.375, r"\(\frac{3}{8}\)", True),
+    (5 / 13, r"\(\frac{5}{13}\)", True),
+    (-1.6, r"The top's height is changing at \(- \frac{8}{5}\,\text{ft/s}\)", True),
+    (-0.2, r"\(- \frac{1}{5}\,\text{rad/s}\) (the angle is decreasing).", True),
+    (-0.75, r"\(-\$0.75\) per play", True),
+    (0.815, r"Approximately \(81.5\%\).", True),
+    (0.75, r"\(-\$0.75\) per play", False),          # sign matters
+    (8.0, r"\(\frac{8}{5}\)", False),               # a fraction is one number, not 8 and 5
+    (1.6, r"\(\dfrac{16}{10}\)", True),
+])
+def test_matches_latex_keys(computed, key, expected):
+    assert any(matches(computed, n) for n in numbers_in_key(key)) is expected
+
+
+@pytest.mark.parametrize("key, expected", [
+    (r"1\frac{1}{2}", 1.5),
+    (r"1 \frac{1}{2}", 1.5),
+    (r"\(1\,\frac{1}{2}\)", 1.5),
+    (r"2\dfrac{3}{4}", 2.75),
+    (r"2\tfrac{3}{4}", 2.75),
+    (r"-1\frac{1}{2}", -1.5),
+    (r"−1\frac{1}{2}", -1.5),
+    (r"- 1\frac{1}{2}", -1.5),
+    (r"1,234\frac{1}{2}", 1234.5),
+])
+def test_mixed_latex_numbers_are_one_exact_value(key, expected):
+    numbers = numbers_in_key(key)
+    assert len(numbers) == 1
+    assert numbers[0].value == pytest.approx(expected)
+    assert numbers[0].tolerance == 1e-9
+
+
 # --- verify_answer with a fake model ----------------------------------------------------
 
 
@@ -104,6 +140,12 @@ class _FakeLLM:
 def test_verify_match():
     llm = _FakeLLM(True, "answer = 2*6*6")
     assert verify_answer("Area of a 6 by 12 rectangle?", "72 (SENTINEL)", llm=llm).status == "match"
+
+
+def test_mixed_latex_number_does_not_validate_concatenated_digits():
+    result = verify_answer("What is three halves?", r"1\frac{1}{2}",
+                           llm=_FakeLLM(True, "answer = 5.5"))
+    assert result.status == "mismatch"
 
 
 def test_verify_mismatch_reports_computed_value():
@@ -177,6 +219,31 @@ def test_structured_math_requires_raw_output_strings():
     result = run_code(r'answer = {"prompt": r"\begin{pmatrix}1&2\\3&4\end{pmatrix}", "explanation": r"1\ne0"}', structured=True)
     assert result.ok and r'1&2\\3&4' in result.value['prompt']
     assert result.value['explanation'] == r'1\ne0'
+
+
+def test_raw_fstrings_with_latex_are_accepted():
+    # Regression: on Python 3.12+ the text parts of an f-string report only their own
+    # source span, so the check missed the rf prefix and rejected every LaTeX f-string.
+    code = ('import sympy\nx = sympy.symbols("x")\nd = sympy.diff(5*x**3, x)\n'
+            'answer = {"prompt": rf"Find \\(\\frac{{d}}{{dx}} 5x^3\\).", '
+            '"choices": [rf"\\({sympy.latex(d)}\\)", Rf"\\(x\\)", fr"\\({2}\\)"]}')
+    result = run_code(code, structured=True)
+    assert result.ok, result.error
+    assert result.value['prompt'] == r'Find \(\frac{d}{dx} 5x^3\).'
+    assert result.value['choices'] == [r'\(15 x^{2}\)', r'\(x\)', r'\(2\)']
+
+
+def test_unicode_math_symbols_survive_the_subprocess():
+    # Regression: on Windows the child's stdin was encoded as cp1252, so code containing
+    # − or √ crashed with a 'charmap' error and the question failed to generate.
+    result = run_code('answer = {"prompt": r"Is \\(√4 − 1 = 1\\)? ≤ ≥ π"}', structured=True)
+    assert result.ok, result.error
+    assert result.value["prompt"] == r"Is \(√4 − 1 = 1\)? ≤ ≥ π"
+
+
+def test_non_raw_fstrings_with_latex_are_still_rejected():
+    result = run_code('x = 2\nanswer = {"prompt": f"\\\\(x={x}\\\\)"}', structured=True)
+    assert not result.ok and 'raw strings' in result.error
 
 
 def test_structured_plain_text_can_escape_quotes_and_newlines():

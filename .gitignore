@@ -23,3 +23,6 @@ uploads/
 
 # "just" tooling
 justfile
+
+# Local eval output (scripts/eval_practice_exam.py)
+.tmp/
