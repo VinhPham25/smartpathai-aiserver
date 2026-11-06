@@ -75,6 +75,7 @@ See [`.env.example`](.env.example).
 | Variable | Required | Purpose |
 |----------|----------|---------|
 | `OPENAI_API_KEY` | Yes | Graph gen, vision, chat, quizzes, embeddings |
+| `QUIZ_CLARIFY_SERVICE_TOKEN` | Yes for quiz clarifications | Shared secret required from the Node proxy |
 | `OPENAI_API_BASE_URL` | No | Override OpenAI base URL |
 | `NEO4J_URI` | Yes | Aura: `neo4j+ssc://….databases.neo4j.io` if `neo4j+s://` fails SSL |
 | `NEO4J_USERNAME` | Yes | Often the Aura instance id, not `neo4j` |

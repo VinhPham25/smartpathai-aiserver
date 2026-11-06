@@ -3,6 +3,8 @@ import json
 import logging
 import os
 import random
+import re
+import time
 from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
 
@@ -561,7 +563,7 @@ async def chat_generate_json(
         Rules:
         1) Output ONLY JSON (one top-level object). No explanation, no backticks, no extra keys.
         2) Every node and relationship MUST include 'graphId': "{graph_id}" in their properties.
-        3) For each Topic node set 'topicID' (apoc.create.uuid()) in properties if applicable; include 'confidence' numeric 0.0-1.0 when available.
+        3) Do NOT include 'topicID' (the server assigns it); include 'confidence' numeric 0.0-1.0 when available.
         4) Extract distinct concepts, definitions, formulas and worked examples supported by the text. Preserve complete mathematical givens and notation in text properties.
         5) Do not invent content or split one fact into filler nodes to meet a quota. Each node must connect to at least one other node.
         6) Ensure connectivity: prefer links to the center Topic where possible. If you can identify the center name, use it; otherwise set isCenter:true for the detected center.
@@ -1101,6 +1103,117 @@ def chat_generate_conversation_response(user_prompt: str, graph_id: str) -> str:
         raise  # Re-raise the exception to handle it in the API
 
 
+QUIZ_CLARIFY_FALLBACK = (
+    "I can't explain that during the quiz without giving away the answer. "
+    "Try asking what a specific word in the question means."
+)
+
+
+def requests_quiz_answer(student_question: str) -> bool:
+    """Return whether a student is asking to select or reveal an answer."""
+    question = student_question.lower()
+    answer_request_patterns = (
+        r"\b(?:what|which)\s+(?:is\s+)?(?:the\s+)?(?:answer|choice|option)\b",
+        r"\bwhich\s+(?:one\s+)?(?:is\s+)?(?:right|correct)\b",
+        r"\b(?:is|are|was|were)\s+(?:this|that|it|the\s+answer)(?:\s+statement)?\s+(?:correct|right|true|false)\b",
+        r"\b[a-d][).]?\s+(?:is|are)\s+(?:correct|right)\b",
+        r"\b(?:is|are)\s+[a-d][).]?\s+(?:correct|right)\b",
+        r"\b(?:give|tell|reveal|show|hint)\b.*\b(?:answer|correct|right|choice|option)\b",
+        r"\btrue\s+or\s+false\b",
+    )
+    return any(re.search(pattern, question) for pattern in answer_request_patterns)
+
+
+def reveals_answer(reply: str, question: str, correct_answer: str) -> bool:
+    """
+    Check whether a clarification reply contains the correct answer's wording.
+
+    Strips a leading choice letter ("A) ATP" -> "ATP") and looks for that text as whole words.
+    Blocks True/False answers and direct option-letter selections explicitly.
+    """
+
+    choice = re.match(r"^([A-Da-d])[).]\s*(.+)$", correct_answer.strip())
+    answer = choice.group(2) if choice else correct_answer.strip()
+    choice_letter = choice.group(1).lower() if choice else None
+    normalized_reply = reply.strip().lower()
+
+    if answer.lower() in ("true", "false"):
+        return bool(re.search(r"\b(?:true|false)\b", reply, re.IGNORECASE))
+
+    if choice_letter:
+        if normalized_reply in {choice_letter, f"{choice_letter}.", f"{choice_letter})"}:
+            return True
+        if re.search(rf"\b(?:answer|choice|option|it)\s*(?:is|:)?\s*{re.escape(choice_letter)}\b", reply, re.IGNORECASE):
+            return True
+
+    if len(answer) < 3:
+        return False
+    stem = re.split(r"(?:^|\s)[A-Da-d][).]\s", question, maxsplit=1)[0]
+    pattern = re.compile(rf"\b{re.escape(answer)}(e?s)?\b", re.IGNORECASE)
+    return bool(pattern.search(reply)) and not pattern.search(stem)
+
+
+def quiz_clarify_response(question: str, student_question: str, correct_answer: str) -> str:
+    """
+    Answer a student's clarifying question during a quiz without revealing the answer.
+
+    Unlike the chat assistant, this uses no graph context (which would pull in facts that answer
+    the question) and never sends the correct answer to the model.
+
+    Args:
+        question (str): The quiz question, including its answer choices.
+        student_question (str): What the student asked.
+        correct_answer (str): The correct answer, used only to steer away from it.
+
+    Returns:
+        str: A short clarification, or a fixed refusal if the reply would reveal the answer.
+    """
+
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise ValueError("OpenAI API key not found in environment variables")
+    openai.api_key = api_key
+
+    if requests_quiz_answer(student_question):
+        return QUIZ_CLARIFY_FALLBACK
+
+    system = """You help a student understand terms while they take a quiz, without helping them answer it.
+Rules:
+- Never state, hint at, or imply which choice is correct. Never rule a choice in or out either: saying a choice is "not" what the question asks, or comes "before"/"after"/"instead of" something the question asks about, gives the answer away by elimination.
+- Only give a short, general dictionary-style definition. Do not solve factual questions or connect an explanation to a quiz question.
+- If the student asks whether a choice is right, wrong, or fits the question, decline in one sentence and offer to define a term instead.
+- If explaining something would give the answer away, say you can't explain that one during the quiz.
+- If the student asks for the answer or a hint, decline in one sentence and offer to explain a term.
+- Reply in 2-4 sentences. Don't end with a question.
+
+Examples (question: "What is the first stage of cellular respiration?"):
+- Student: "Is the Krebs cycle the first stage?" Good: "I can't say whether a choice fits during the quiz, but I can explain what any term means." Bad: "The Krebs cycle comes after another stage."
+- Student: "What is fermentation?" Good: "Fermentation is a way some cells break down sugar without oxygen." Bad: "Fermentation isn't part of the main pathway the question is about." """
+
+    try:
+        response = openai.chat.completions.create(
+            model="gpt-4o-mini",
+            temperature=0.2,
+            messages=[
+                {"role": "system", "content": system},
+                {
+                    "role": "user",
+                    "content": f"Student's clarification request: {student_question}",
+                },
+            ],
+        )
+        reply = response.choices[0].message.content.strip()
+    except Exception as e:
+        logger.error(f"Error generating quiz clarification: {str(e)}")
+        raise
+
+    # ponytail: only catches the answer's exact wording; paraphrases rely on the prompt above.
+    if reveals_answer(reply, question, correct_answer):
+        logger.info("Quiz clarification blocked: reply contained the correct answer")
+        return QUIZ_CLARIFY_FALLBACK
+    return reply
+
+
 @deprecated(
     "Since we are moving towards structured JSON output, this function to remove code block markers is no longer needed. The new approach avoids raw Cypher output and directly generates structured data."
 )
@@ -1494,6 +1607,32 @@ def generate_questions_with_answers(graph_id: str) -> List[Dict]:
     finally:
         driver.close()
 
+CONFIDENCE_DECAY_RATE = 0.05
+CONFIDENCE_DECAY_INTERVAL_DAYS = 30
+
+
+def calculate_decayed_confidence(
+    confidence_score: float,
+    last_practiced_at: int,
+    current_time_ms: int,
+) -> float:
+    """Calculate confidence decay based on days since last practice."""
+
+    if last_practiced_at is None:
+        return confidence_score
+
+    milliseconds_per_day = 24 * 60 * 60 * 1000
+
+    days_elapsed = max(
+        0,
+        (current_time_ms - last_practiced_at) / milliseconds_per_day
+    )
+
+    decay_amount = (
+        days_elapsed / CONFIDENCE_DECAY_INTERVAL_DAYS
+    ) * CONFIDENCE_DECAY_RATE
+
+    return max(0.0, min(1.0, confidence_score - decay_amount))
 
 def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
     """
@@ -1522,12 +1661,23 @@ def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
                 """
                 MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
                 WHERE n.graphId = $graph_id
-                RETURN COALESCE(n.topicID, elementId(n)) as conceptId, r.confidenceScore as score
+                RETURN COALESCE(n.topicID, elementId(n)) as conceptId,
+                    r.confidenceScore as score,
+                    COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
             """,
                 {"user_id": user_id, "graph_id": graph_id},
             )
 
-            progress_dict = {record["conceptId"]: record["score"] for record in result}
+            current_time_ms = int(time.time() * 1000)
+            progress_dict = {
+                record["conceptId"]: (
+                    calculate_decayed_confidence(record["score"], record["lastPracticedAt"], current_time_ms,
+                    )
+                if record["score"] is not None
+                else None
+                )
+                for record in result
+            }
             logger.info(
                 f"Fetched progress for user {user_id} on graph {graph_id}: {len(progress_dict)} topics found."
             )
@@ -1576,8 +1726,8 @@ async def update_confidence_score(
                     WHERE elementId(n) = $concept_id
                     MERGE (u)-[r:HAS_PROGRESS]->(n)
                     ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
-                    ON MATCH SET r.updatedAt = timestamp()
-                    RETURN r.confidenceScore as score
+                    RETURN r.confidenceScore as score,
+                        COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
                 """,
                     {"user_id": user_id, "concept_id": concept_id},
                 )
@@ -1589,8 +1739,8 @@ async def update_confidence_score(
                     MERGE (t:Topic {topicID: $concept_id})
                     MERGE (u)-[r:HAS_PROGRESS]->(t)
                     ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
-                    ON MATCH SET r.updatedAt = timestamp()
-                    RETURN r.confidenceScore as score
+                    RETURN r.confidenceScore as score,
+                        COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
                 """,
                     {"user_id": user_id, "concept_id": concept_id},
                 )
@@ -1600,7 +1750,11 @@ async def update_confidence_score(
                 logger.error(f"Could not find/create node for concept_id: {concept_id}")
                 return
 
-            current_score = record["score"]
+            current_score = calculate_decayed_confidence(
+                record["score"],
+                record["lastPracticedAt"],
+                int(time.time() * 1000),
+            )
 
             # Update score
             if is_correct:
@@ -1617,7 +1771,7 @@ async def update_confidence_score(
                     """
                     MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
                     WHERE elementId(n) = $concept_id
-                    SET r.confidenceScore = $new_score
+                    SET r.confidenceScore = $new_score, r.updatedAt = timestamp()
                 """,
                     {
                         "user_id": user_id,
@@ -1629,7 +1783,7 @@ async def update_confidence_score(
                 session.run(
                     """
                     MATCH (:User {id: $user_id})-[r:HAS_PROGRESS]->(:Topic {topicID: $concept_id})
-                    SET r.confidenceScore = $new_score
+                    SET r.confidenceScore = $new_score, r.updatedAt = timestamp()
                 """,
                     {
                         "user_id": user_id,
@@ -1722,7 +1876,6 @@ def get_single_node_context(
             exposure_count: COALESCE(n.exposure_count, 0),
             node_identifier: node_identifier
         } as nodeInfo
-        LIMIT 100
     """
 
     result = session.run(query, {"graph_id": graph_id, "used_nodes": list(used_nodes)})
@@ -1731,39 +1884,58 @@ def get_single_node_context(
     if not nodes:
         return None
 
-    # If we have confidence data, prioritize low-confidence topics
+    # # Prioritize concepts based on their confidence scores
     if confidence_dict:
-        # Separate nodes into low confidence (< 0.5) and others
+        # Separate assessed weak, unassessed, and stronger concepts
         low_confidence_nodes = []
+        unassessed_nodes = []
         other_nodes = []
 
         for record in nodes:
             info = record["nodeInfo"]
-            topic_id = info.get("topicID")
-            if topic_id:
-                confidence = confidence_dict.get(topic_id, 0.5)
-            else:
-                confidence = 0.5  # Default for non-topic nodes
 
-            if confidence <= 0.5:
+            concept_id = info.get("topicID") or info.get("node_id")
+
+            confidence = confidence_dict.get(concept_id)
+
+            if confidence is None:
+                unassessed_nodes.append(record)
+            elif confidence <= 0.5:
                 low_confidence_nodes.append((record, confidence))
             else:
                 other_nodes.append((record, confidence))
 
-        # 80% chance to pick from low confidence nodes if available
-        if low_confidence_nodes and random.random() < 0.8:
-            weights = [1.0 - conf for _, conf in low_confidence_nodes]
-            selected_record = random.choices(
-                [rec for rec, _ in low_confidence_nodes], weights=weights, k=1
+        #priority 1: select weakest concepts first
+        if low_confidence_nodes:
+            selected_record = min(
+                low_confidence_nodes, key = lambda item: item[1]
             )[0]
+        #priority 2: select unassessed topics after finished all weak ones
+        elif unassessed_nodes:
+            # Prioritize unassessed concepts with the most supporting context
+            def richness_score(record):
+                info = record["nodeInfo"]
+                return (
+                    len(info.get("definitions", []))
+                    + len(info.get("examples", []))
+                    + len(info.get("subtopics", []))
+                    + int(bool(info.get("text")))
+                    + int(bool(info.get("name")))
+                )
+            selected_record = max(
+                unassessed_nodes,
+                key=richness_score
+            )
+
+        #priority 3: select strongest topics (weakest ones first)
         elif other_nodes:
-            selected_record = random.choice([rec for rec, _ in other_nodes])
-        elif low_confidence_nodes:
-            selected_record = random.choice([rec for rec, _ in low_confidence_nodes])
+            selected_record = min(
+                other_nodes, key = lambda item: item[1]
+            )[0]
         else:
             return None
     else:
-        # No confidence data, pick randomly with richness scoring
+        # No confidence data: prioritize concepts with richer context
         nodes_with_richness = []
         for record in nodes:
             info = record["nodeInfo"]
@@ -1781,18 +1953,20 @@ def get_single_node_context(
 
         # Sort by richness and add some randomness
         nodes_with_richness.sort(key=lambda x: x[1], reverse=True)
-        # Pick from top 50% with randomness
-        top_half = max(1, len(nodes_with_richness) // 2)
-        selected_record = random.choice(nodes_with_richness[:top_half])[0]
+
+        # Select the node with the highest richness score
+        selected_record = nodes_with_richness[0][0]
 
     info = selected_record["nodeInfo"]
 
-    # Get confidence score (only for Topics)
-    topic_id = info.get("topicID")
-    confidence = (
-        confidence_dict.get(topic_id, 0.5) if (confidence_dict and topic_id) else 0.5
-    )
+    # Get confidence using the same concept ID as progress tracking
+    concept_id = info.get("topicID") or info.get("node_id")
 
+    confidence = (
+        confidence_dict.get(concept_id)
+        if confidence_dict
+        else None
+    )
     # Format the context based on node type
     node_labels = info.get("node_labels", [])
     node_name = info.get("name") or info.get("text") or "Unknown"
@@ -1829,6 +2003,7 @@ def get_single_node_context(
 
     # If topic_id is None (non-Topic nodes), use node_id as the conceptId
     # This ensures all nodes have a consistent identifier for confidence tracking
+    topic_id = info.get("topicID")
     concept_id = topic_id if topic_id else node_id
 
     return {
@@ -1946,6 +2121,29 @@ def update_topic_exposure(session: neo4j.Session, graph_id: str, topic_name: str
         )
 
 
+def shuffle_mcq_options(options: List[str], correct_answer: str) -> Tuple[List[str], str]:
+    """
+    Shuffle "A) ..."-style MCQ options and return (relabeled options, new correct letter).
+    The LLM tends to put the right answer at A; this spreads it across A-D.
+    Returns the inputs unchanged if they aren't 4 lettered options with a valid answer letter.
+    """
+    letters = "ABCD"
+    letter = (correct_answer or "").strip().upper()[:1]
+    if len(options) != 4 or letter not in letters:
+        return options, correct_answer
+    texts = []
+    for i, opt in enumerate(options):
+        opt = opt.strip()
+        if not opt.upper().startswith(f"{letters[i]})"):
+            return options, correct_answer
+        texts.append(opt[2:].strip())
+    order = list(range(4))
+    random.shuffle(order)
+    shuffled = [texts[i] for i in order]
+    new_letter = letters[order.index(letters.index(letter))]
+    return [f"{letters[i]}) {t}" for i, t in enumerate(shuffled)], new_letter
+
+
 def generate_langchain_questions(
     graph_id: str,
     num_questions: int = 5,
@@ -2021,6 +2219,12 @@ def generate_langchain_questions(
                 logger.warning("No nodes found in graph")
                 return []
 
+            # question_type is reassigned to each question's type inside the loop, so keep the
+            # requested type separately; otherwise "mixed" locks onto whatever question 1 was.
+            requested_type = question_type
+            # Different nodes about the same idea often produce the same question; skip repeats.
+            seen_questions = set()
+
             while len(questions) < num_questions and attempts < max_attempts:
                 attempts += 1
 
@@ -2059,9 +2263,9 @@ def generate_langchain_questions(
 
                 # Select question type and difficulty
                 # If question_type is specified, use it; otherwise ensure balanced mix
-                if question_type and question_type in ["mcq", "tf", "open_ended"]:
+                if requested_type and requested_type in ["mcq", "tf", "open_ended"]:
                     # Use specified question type, randomize difficulty
-                    selected_type = question_type
+                    selected_type = requested_type
                     difficulty = random.choice(["basic", "medium", "complex"])
                     logger.debug(f"Using specified question type: {selected_type}")
                 else:
@@ -2150,8 +2354,18 @@ def generate_langchain_questions(
                     "topic_name", "Unknown"
                 )
                 node_type = topic_data.get("node_type", "Node")
+
+                #change
+                confidence_score = topic_data["confidence_score"]
+
+                confidence_display = (
+                    f"{confidence_score:.2f}"
+                    if confidence_score is not None
+                    else "Unassessed"
+                )
+
                 logger.info(
-                    f"{node_type}: {node_name}, Confidence: {topic_data['confidence_score']:.2f}, Type: {question_type}, Difficulty: {difficulty}"
+                    f"{node_type}: {node_name}, Confidence: {confidence_display}, Type: {question_type}, Difficulty: {difficulty}"
                 )
 
                 # Update exposure count after selecting this node (only for Topics)
@@ -2270,6 +2484,13 @@ def generate_langchain_questions(
                                     }}
                                     """
                 else:  # tf
+                    # Models write true statements far more often; pick the answer here so quizzes are ~50/50.
+                    tf_answer = random.choice(["T", "F"])
+                    tf_rule = (
+                        "The statement MUST be TRUE according to the content (correct_answer \"T\")"
+                        if tf_answer == "T"
+                        else "The statement MUST be FALSE: change one key fact from the content so it is clearly wrong (correct_answer \"F\")"
+                    )
                     template = """Generate ONE true/false question based on this academic content.
 
                                 Content:
@@ -2277,7 +2498,8 @@ def generate_langchain_questions(
 
                                 Difficulty: BASIC - Test fundamental understanding
                                 Requirements:
-                                - Clear, unambiguous statement
+                                - __TF_RULE__
+                                - Clear, unambiguous statement""".replace("__TF_RULE__", tf_rule) + """
                                 - Target specific concepts from the content
                                 - Test basic recall and comprehension
                                 - One-sentence explanation of the correct answer
@@ -2330,10 +2552,21 @@ def generate_langchain_questions(
                                 "C) Missing option",
                                 "D) Missing option",
                             ]
+                        q["options"], q["correct_answer"] = shuffle_mcq_options(
+                            q["options"], q["correct_answer"]
+                        )
                         question_text = question_text + "\n" + "\n".join(q["options"])
                     elif q["type"] == "open_ended":
                         # Open-ended questions don't need formatting, just use as-is
                         pass
+
+                    question_key = re.sub(r"[^a-z0-9]+", " ", q["question"].lower()).strip()
+                    if question_key in seen_questions:
+                        logger.info(f"Skipping duplicate question: {q['question'][:80]}")
+                        if not requested_type:
+                            question_types_used[question_type] -= 1  # free the slot in the mix
+                        continue
+                    seen_questions.add(question_key)
 
                     # Get the concept_id for confidence tracking
                     # This is either the topicID (for Topic nodes) or elementId (for other nodes)
@@ -2352,6 +2585,7 @@ def generate_langchain_questions(
                             ),  # May be None for non-topic nodes
                             "conceptId": concept_id,  # Use for confidence tracking
                             "concept_id": concept_id,  # Alternative field name
+                            "concept_name": node_name,  # Saved with progress so it can always be labeled
                             "node_type": topic_data.get(
                                 "node_type"
                             ),  # Include node type for frontend

@@ -2,11 +2,13 @@ import asyncio
 import logging
 import hmac
 import os
+import secrets
 import shutil
 import threading
 import uuid
 from typing import List, Optional
 
+import certifi
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -23,6 +25,7 @@ from helpers import (
     generate_questions_with_answers,
     get_driver,
     get_user_progress,
+    quiz_clarify_response,
     showGraph,
     store_graph_metadata,
     update_confidence_score,
@@ -39,6 +42,12 @@ from typing_extensions import deprecated
 
 # Load logger
 logger = logging.getLogger(__name__)
+
+# Neo4j Aura's certificate chains to a root that many local Pythons don't trust: Windows only
+# downloads it on demand, and python.org builds on macOS ship with no roots at all. The driver
+# then fails with "Unable to retrieve routing information". Python's TLS reads SSL_CERT_FILE,
+# so point it at certifi's bundle unless the environment already sets one.
+os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 # Initialize FastAPI app
 app = FastAPI()
@@ -1303,6 +1312,53 @@ async def grade_practice_exam_endpoint(request: GradePracticeExamRequest) -> JSO
     except Exception:
         logger.exception("Error grading practice exam")
         raise HTTPException(status_code=502, detail="Practice exam grading service failed")
+
+
+class QuizClarifyRequest(BaseModel):
+    """
+    Request model for the /clarify-quiz-question endpoint.
+
+    Args:
+        BaseModel: The base model from Pydantic used for request validation and parsing.
+    """
+
+    question: str
+    student_question: str
+    correct_answer: str
+
+
+@app.post("/clarify-quiz-question")
+async def clarify_quiz_question(
+    request: QuizClarifyRequest,
+    x_quiz_clarify_token: Optional[str] = Header(None),
+) -> JSONResponse:
+    """
+    /clarify-quiz-question endpoint - answers a student's clarifying question during a quiz without revealing the answer.
+    Separate from /generate-conversation-response because the chat prompt answers directly and pulls in graph facts.
+
+    Returns:
+        JSONResponse: { "status": "success", "message": str }
+    """
+
+    expected_token = os.getenv("QUIZ_CLARIFY_SERVICE_TOKEN")
+    if not expected_token:
+        logger.error("QUIZ_CLARIFY_SERVICE_TOKEN is not configured")
+        raise HTTPException(status_code=503, detail="Quiz clarification service is not configured")
+    if not x_quiz_clarify_token or not secrets.compare_digest(x_quiz_clarify_token, expected_token):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if not request.student_question.strip():
+        raise HTTPException(status_code=400, detail="student_question is required")
+    try:
+        message = await asyncio.to_thread(
+            quiz_clarify_response,
+            request.question,
+            request.student_question,
+            request.correct_answer,
+        )
+        return JSONResponse({"status": "success", "message": message})
+    except Exception as e:
+        logger.error(f"Error clarifying quiz question: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/")
