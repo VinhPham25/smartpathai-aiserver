@@ -1676,6 +1676,33 @@ def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
     finally:
         driver.close()
 
+def calculate_bayesian_confidence(
+    current_score: float, is_correct: bool
+) -> float:
+    """Calculate updated mastery probability using Bayesian Knowledge Tracing."""
+
+    learning_probability = 0.1
+    guessing_probability = 0.2
+    slipping_probability = 0.1
+
+    if is_correct:
+        numerator = current_score * (1 - slipping_probability)
+        denominator = numerator + (
+            (1 - current_score) * guessing_probability
+        )
+    else:
+        numerator = current_score * slipping_probability
+        denominator = numerator + (
+            (1 - current_score) * (1 - guessing_probability)
+        )
+
+    posterior = numerator / denominator
+
+    new_score = posterior + (
+        (1 - posterior) * learning_probability
+    )
+
+    return new_score
 
 async def update_confidence_score(
     user_id: str, concept_id: str, is_correct: bool, is_retry: bool
@@ -1713,7 +1740,7 @@ async def update_confidence_score(
                     MATCH (n)
                     WHERE elementId(n) = $concept_id
                     MERGE (u)-[r:HAS_PROGRESS]->(n)
-                    ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
+                    ON CREATE SET r.confidenceScore = 0.2, r.createdAt = timestamp()
                     RETURN r.confidenceScore as score,
                         COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
                 """,
@@ -1726,7 +1753,7 @@ async def update_confidence_score(
                     MERGE (u:User {id: $user_id})
                     MERGE (t:Topic {topicID: $concept_id})
                     MERGE (u)-[r:HAS_PROGRESS]->(t)
-                    ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
+                    ON CREATE SET r.confidenceScore = 0.2, r.createdAt = timestamp()
                     RETURN r.confidenceScore as score,
                         COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
                 """,
@@ -1738,20 +1765,11 @@ async def update_confidence_score(
                 logger.error(f"Could not find/create node for concept_id: {concept_id}")
                 return
 
-            current_score = calculate_decayed_confidence(
-                record["score"],
-                record["lastPracticedAt"],
-                int(time.time() * 1000),
-            )
+            # Use the previously stored confidence as the prior probability
+            current_score = record["score"]
 
-            # Update score
-            if is_correct:
-                current_score += 0.1 if not is_retry else 0.05
-            else:
-                current_score -= 0.1
-
-            # Clamp score between 0 and 1
-            new_score = max(0, min(1, current_score))
+            # Update confidence using Bayesian Knowledge Tracing
+            new_score = calculate_bayesian_confidence(current_score, is_correct)
 
             # Save the new score
             if is_element_id:
