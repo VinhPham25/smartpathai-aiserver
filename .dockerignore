@@ -18,3 +18,7 @@ package-lock.json
 *.md
 test
 tests
+just
+benchmarks/samples/
+*.log
+justfile

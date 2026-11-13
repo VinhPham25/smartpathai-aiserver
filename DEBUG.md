@@ -1,5 +1,7 @@
 # Debugging your python dependencies installation
 
+The Docker image and recommended local runtime are **Python 3.11**. Prefer that over 3.13.
+
 When running `pip install -r requirements.txt`, if you run into the following error during the build process for your `pandas` or `pillow` installation, a likely culprit is a conflict between the most recent python version (3.13) and the build scripts for these libraries:
 
 ```

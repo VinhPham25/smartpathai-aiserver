@@ -28,6 +28,12 @@ Connect them using the below when applicable:
     - LEADS_TO should link nodes in a cause-and-effect or sequential relationship, pointing from cause to effect
     - APPLICATION_OF should link a Topic to a Subtopic or Application node representing practical or elective use
 
+CENTER-BASED GRAPH (required):
+- The graph has exactly ONE main Topic that is the main idea of the whole document (e.g. the chapter title or primary subject). This is the CENTER node.
+- For this run: {center_instruction}
+- All other nodes branch FROM the center: prerequisites (HAS_PREREQUISITE from center), subtopics, definitions, and examples link to the center or to nodes already linked to the center. No separate clusters.
+- Every node must connect (directly or through other nodes) to the center. No orphan nodes.
+
 IMPORTANT: Add a property 'graphId: "{graph_id}"' to EVERY node and relationship you create.
 This is critical for separating different graphs in the database.
 
@@ -43,6 +49,10 @@ Rules:
 - Only create Subtopic nodes for concepts that are explicitly subtopics of main topics.
 - Do not create duplicate nodes; if a concept already exists as a Topic, do not create it again as a Subtopic.
 - Do not include any explanations or apologies in your responses.
+- One Topic per graph is the center: set isCenter: true.
+- All other Topics have isCenter: false or omit it.
+- Prerequisites branch from the center: the center Topic HAS_PREREQUISITE → prerequisite concepts. 
+- Attach prerequisites to the center or to subtopics of the center.
 
 Previous generated cypher queries:
 {schema_summary}
