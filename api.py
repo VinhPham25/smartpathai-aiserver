@@ -5,10 +5,10 @@ import secrets
 import shutil
 import threading
 import uuid
-from typing import Optional
+from typing import Dict, Optional
 
 import certifi
-from fastapi import FastAPI, Header, HTTPException, Query, UploadFile
+from fastapi import Body, FastAPI, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from helpers import (
@@ -23,11 +23,9 @@ from helpers import (
     generate_questions,
     generate_questions_with_answers,
     get_driver,
-    get_user_progress,
     quiz_clarify_response,
     showGraph,
     store_graph_metadata,
-    update_confidence_score,
     verify_user_answer,
 )
 from langchain.text_splitter import RecursiveCharacterTextSplitter
@@ -895,6 +893,9 @@ def get_questions(
     user_id: Optional[str] = Query(
         None, description="Optional user ID to tailor questions to their progress."
     ),
+    mongo_progress: Optional[Dict[str, float]] = Body(
+        None, embed=True, description="MongoDB confidence scores keyed by concept ID."
+    ),
     length: int = Query(
         5, enum=[5, 10, 15], description="Number of questions to generate."
     ),
@@ -960,11 +961,9 @@ def get_questions(
             driver.close()
             driver = None
 
-        # Fetch user progress if user_id is provided (this creates its own driver)
-        progress = {}
-        if user_id:
-            logger.info(f"Fetching progress for user {user_id}")
-            progress = get_user_progress(user_id, graph_id)
+        # Confidence is supplied by the Node service from MongoDB; Neo4j remains the graph source.
+        progress = mongo_progress or {}
+        logger.info(f"Received MongoDB progress for {len(progress)} concepts")
 
         # Generate questions (these functions handle their own driver connections)
         if use_langchain:
@@ -1237,19 +1236,12 @@ async def verify_answer(request: VerifyAnswerRequest) -> JSONResponse:
             request.question, request.userAnswer, request.correctAnswer
         )
 
-        # Update confidence score
-        await update_confidence_score(
-            request.userId, request.conceptId, is_correct, request.isRetry
-        )
-
-        return JSONResponse(
-            {
-                "status": "success",
-                "isCorrect": is_correct,
-                "feedback": feedback,
-                "followUpQuestion": follow_up_question,
-            }
-        )
+        return JSONResponse({
+            "status": "success",
+            "isCorrect": is_correct,
+            "feedback": feedback,
+            "followUpQuestion": follow_up_question
+        })
     except Exception as e:
         logger.error(f"Error verifying answer: {e}")
         raise HTTPException(status_code=500, detail=str(e))
