@@ -1851,6 +1851,10 @@ def get_single_node_context(
         OPTIONAL MATCH (t:Topic)-[:HAS_SUBTOPIC|HAS_DEFINITION|HAS_EXAMPLE]->(n)
         WHERE t.graphId = $graph_id
         WITH n, node_labels, node_identifier, definitions, examples, subtopics, collect(DISTINCT t.name) as parent_topics
+        // Get prerequisite concepts
+        OPTIONAL MATCH (n)-[:HAS_PREREQUISITE]->(p)
+        WHERE p.graphId = $graph_id
+        WITH n, node_labels, node_identifier, definitions, examples, subtopics, parent_topics, collect(DISTINCT COALESCE(p.topicID, elementId(p))) as prerequisites
         RETURN {
             node_id: elementId(n),
             node_labels: node_labels,
@@ -1861,6 +1865,7 @@ def get_single_node_context(
             examples: examples,
             subtopics: subtopics,
             parent_topics: parent_topics,
+            prerequisites: prerequisites,
             exposure_count: COALESCE(n.exposure_count, 0),
             node_identifier: node_identifier
         } as nodeInfo
@@ -1871,6 +1876,9 @@ def get_single_node_context(
 
     if not nodes:
         return None
+
+    PREREQUISITE_TRIGGER_THRESHOLD = 0.30
+    PREREQUISITE_REVIEW_THRESHOLD = 0.50
 
     # # Prioritize concepts based on their confidence scores
     if confidence_dict:
@@ -1893,11 +1901,38 @@ def get_single_node_context(
             else:
                 other_nodes.append((record, confidence))
 
-        #priority 1: select weakest concepts first
+        # Priority 1: Select the weakest concept first
         if low_confidence_nodes:
-            selected_record = min(
-                low_confidence_nodes, key = lambda item: item[1]
-            )[0]
+            selected_record, lowest_confidence = min(
+                low_confidence_nodes,
+                key=lambda item: item[1]
+            )
+
+            # Check prerequisites only when confidence is below 30%
+            if lowest_confidence < PREREQUISITE_TRIGGER_THRESHOLD:
+                prerequisites = selected_record["nodeInfo"].get(
+                    "prerequisites", []
+                )
+                prerequisite_candidates = []
+
+                for record in nodes:
+                    info = record["nodeInfo"]
+                    concept_id = info.get("topicID") or info.get("node_id")
+                    confidence = confidence_dict.get(concept_id)
+
+                    if (
+                        concept_id in prerequisites
+                        and confidence is not None
+                        and confidence <= PREREQUISITE_REVIEW_THRESHOLD
+                    ):
+                        prerequisite_candidates.append((record, confidence))
+
+                # Prioritize the weakest prerequisite if one needs review
+                if prerequisite_candidates:
+                    selected_record = min(
+                        prerequisite_candidates,
+                        key=lambda item: item[1]
+                    )[0]
         #priority 2: select unassessed topics after finished all weak ones
         elif unassessed_nodes:
             # Prioritize unassessed concepts with the most supporting context
