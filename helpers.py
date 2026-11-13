@@ -2290,73 +2290,7 @@ def generate_langchain_questions(
                     difficulty = random.choice(["basic", "medium", "complex"])
                     logger.debug(f"Using specified question type: {selected_type}")
                 else:
-                    # For mixed mode, ensure balanced distribution of question types
-                    # Strategy: For first 3 questions, guarantee one of each type
-                    # After that, ensure balanced distribution
-                    questions_generated = len(questions)
-
-                    # Find which types haven't been used yet
-                    unused_types = [
-                        qt for qt in all_question_types if question_types_used[qt] == 0
-                    ]
-
-                    if questions_generated < 3:
-                        # First 3 questions: MUST use a type that hasn't been used yet
-                        if unused_types:
-                            # Force selection from unused types only
-                            selected_type = random.choice(unused_types)
-                            logger.info(
-                                f"Mixed mode (first 3, Q{questions_generated + 1}): forcing unused type {selected_type} (unused: {unused_types}, used: {[qt for qt in all_question_types if question_types_used[qt] > 0]})"
-                            )
-                        else:
-                            # All types used in first 3 (shouldn't happen, but handle it)
-                            min_count = min(question_types_used.values())
-                            underrepresented_types = [
-                                qt
-                                for qt in all_question_types
-                                if question_types_used[qt] == min_count
-                            ]
-                            selected_type = (
-                                random.choice(underrepresented_types)
-                                if underrepresented_types
-                                else random.choice(all_question_types)
-                            )
-                            logger.warning(
-                                f"Mixed mode (first 3, Q{questions_generated + 1}): all types used, selecting from underrepresented: {selected_type}"
-                            )
-                    else:
-                        # After first 3, ensure balanced distribution
-                        min_count = min(question_types_used.values())
-                        max_count = max(question_types_used.values())
-
-                        # Find types that are underrepresented (have the minimum count)
-                        underrepresented_types = [
-                            qt
-                            for qt in all_question_types
-                            if question_types_used[qt] == min_count
-                        ]
-
-                        # Always prefer underrepresented types to maintain balance
-                        if len(underrepresented_types) > 0:
-                            # If there's any imbalance, ALWAYS pick from underrepresented
-                            if max_count > min_count:
-                                # 100% chance to pick from underrepresented types when imbalanced
-                                selected_type = random.choice(underrepresented_types)
-                                logger.info(
-                                    f"Mixed mode (Q{questions_generated + 1}): selected underrepresented {selected_type} (min={min_count}, max={max_count}, underrepresented: {underrepresented_types})"
-                                )
-                            else:
-                                # Balanced, pick randomly from all
-                                selected_type = random.choice(underrepresented_types)
-                                logger.info(
-                                    f"Mixed mode (Q{questions_generated + 1}): balanced selection {selected_type}"
-                                )
-                        else:
-                            # Fallback (shouldn't happen)
-                            selected_type = random.choice(all_question_types)
-                            logger.warning(
-                                f"Mixed mode (Q{questions_generated + 1}): fallback random selection {selected_type}"
-                            )
+                    selected_type = random.choice(all_question_types)
 
                     # Randomize difficulty
                     difficulty = random.choice(["basic", "medium", "complex"])

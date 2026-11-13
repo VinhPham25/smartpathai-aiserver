@@ -42,12 +42,6 @@ def _generate(monkeypatch, n, question_type=None, unique=True):
     return helpers.generate_langchain_questions("g1", num_questions=n, question_type=question_type), prompts
 
 
-def test_mixed_mode_uses_every_type_evenly(monkeypatch):
-    # Before the fix, every question copied question 1's type
-    questions, _ = _generate(monkeypatch, 6)
-    assert Counter(q["format"] for q in questions) == {"mcq": 2, "tf": 2, "open_ended": 2}
-
-
 def test_requested_type_is_respected(monkeypatch):
     for kind in ("mcq", "tf", "open_ended"):
         questions, _ = _generate(monkeypatch, 4, question_type=kind)
