@@ -11,7 +11,7 @@ from pdfparser import PDFParser
 from Neo4jHandler import Neo4jHandler
 from helpers import (chat_generate_cypher, chat_generate_conversation_response, generate_questions, 
                   generate_questions_with_answers, generate_langchain_questions, remove_code_block_markers, 
-                  showGraph, get_driver, verify_user_answer, update_confidence_score, get_user_progress)
+                  showGraph, get_driver, verify_user_answer)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import logging
 from dotenv import load_dotenv
@@ -458,6 +458,7 @@ async def get_questions(graph_id: str = Query(..., description="The unique ident
 def get_questions(
     graph_id: str,
     user_id: Optional[str] = Query(None, description="Optional user ID to tailor questions to their progress."),
+    mongo_progress: Optional[Dict[str, float]] = Body(None, embed=True, description="MongoDB confidence scores keyed by concept ID."),
     length: int = Query(5, enum=[5, 10, 15], description="Number of questions to generate."),
     use_langchain: bool = Query(True, description="Use LangChain-backed generator."),
     question_type: Optional[str] = Query(None, description="Filter by question type: 'mcq', 'tf', 'open_ended', or None for random mix."),
@@ -487,11 +488,9 @@ def get_questions(
             driver.close()
             driver = None
 
-        # Fetch user progress if user_id is provided (this creates its own driver)
-        progress = {}
-        if user_id:
-            logger.info(f"Fetching progress for user {user_id}")
-            progress = get_user_progress(user_id, graph_id)
+        # Confidence is supplied by the Node service from MongoDB; Neo4j remains the graph source.
+        progress = mongo_progress or {}
+        logger.info(f"Received MongoDB progress for {len(progress)} concepts")
 
         # Generate questions (these functions handle their own driver connections)
         if use_langchain:
@@ -636,9 +635,6 @@ async def verify_answer(request: VerifyAnswerRequest):
         is_correct, feedback, follow_up_question = await verify_user_answer(
             request.question, request.userAnswer, request.correctAnswer
         )
-
-        # Update confidence score
-        await update_confidence_score(request.userId, request.conceptId, is_correct, request.isRetry)
 
         return JSONResponse({
             "status": "success",

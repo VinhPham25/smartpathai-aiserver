@@ -678,110 +678,6 @@ def generate_questions_with_answers(graph_id):
         driver.close()
 
 
-def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
-    """
-    Fetches a user's confidence scores for all nodes (topics and concepts) in a given graph.
-    Returns a dict mapping concept_id (topicID or elementId) to confidence score.
-    """
-    if not user_id:
-        return {}
-
-    driver = get_driver()
-    try:
-        with driver.session() as session:
-            result = session.run("""
-                MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
-                WHERE n.graphId = $graph_id
-                RETURN COALESCE(n.topicID, elementId(n)) as conceptId, r.confidenceScore as score
-            """, {"user_id": user_id, "graph_id": graph_id})
-
-            progress_dict = {record["conceptId"]: record["score"] for record in result}
-            logger.info(f"Fetched progress for user {user_id} on graph {graph_id}: {len(progress_dict)} topics found.")
-            return progress_dict
-    except Exception as e:
-        logger.error(f"Error fetching user progress: {str(e)}")
-        return {}
-    finally:
-        driver.close()
-
-
-async def update_confidence_score(user_id: str, concept_id: str, is_correct: bool, is_retry: bool):
-    """
-    Updates the confidence score for a user on a specific concept.
-    Handles both topicID (for Topic nodes) and elementId (for other nodes).
-    """
-    if not user_id or not concept_id:
-        logger.warning("Skipping confidence score update: missing user_id or concept_id.")
-        return
-
-    driver = get_driver()
-    try:
-        with driver.session() as session:
-            # Check if concept_id looks like an elementId (contains colons like "4:uuid:123")
-            is_element_id = ':' in concept_id
-            
-            if is_element_id:
-                # Use elementId to find the node
-                # First, find or create the node's progress tracking
-                result = session.run("""
-                    MERGE (u:User {id: $user_id})
-                    WITH u
-                    MATCH (n)
-                    WHERE elementId(n) = $concept_id
-                    MERGE (u)-[r:HAS_PROGRESS]->(n)
-                    ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
-                    ON MATCH SET r.updatedAt = timestamp()
-                    RETURN r.confidenceScore as score
-                """, {"user_id": user_id, "concept_id": concept_id})
-            else:
-                # Use topicID to find/create Topic node
-                result = session.run("""
-                    MERGE (u:User {id: $user_id})
-                    MERGE (t:Topic {topicID: $concept_id})
-                    MERGE (u)-[r:HAS_PROGRESS]->(t)
-                    ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
-                    ON MATCH SET r.updatedAt = timestamp()
-                    RETURN r.confidenceScore as score
-                """, {"user_id": user_id, "concept_id": concept_id})
-
-            record = result.single()
-            if not record:
-                logger.error(f"Could not find/create node for concept_id: {concept_id}")
-                return
-                
-            current_score = record["score"]
-
-            # Update score
-            if is_correct:
-                current_score += 0.1 if not is_retry else 0.05
-            else:
-                current_score -= 0.1
-
-            # Clamp score between 0 and 1
-            new_score = max(0, min(1, current_score))
-
-            # Save the new score
-            if is_element_id:
-                session.run("""
-                    MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
-                    WHERE elementId(n) = $concept_id
-                    SET r.confidenceScore = $new_score
-                """, {"user_id": user_id, "concept_id": concept_id, "new_score": new_score})
-            else:
-                session.run("""
-                    MATCH (:User {id: $user_id})-[r:HAS_PROGRESS]->(:Topic {topicID: $concept_id})
-                    SET r.confidenceScore = $new_score
-                """, {"user_id": user_id, "concept_id": concept_id, "new_score": new_score})
-
-            logger.info(f"Updated confidence for user {user_id} on concept {concept_id} to {new_score}")
-
-    except Exception as e:
-        logger.error(f"Error updating confidence score: {str(e)}")
-        raise
-    finally:
-        driver.close()
-
-
 def get_single_node_context(session, graph_id: str, used_nodes: set, confidence_dict: Dict[str, float] = None) -> dict:
     """
     Fetch a single node (of any type) with all its context and confidence score.
@@ -861,10 +757,8 @@ def get_single_node_context(session, graph_id: str, used_nodes: set, confidence_
         for record in nodes:
             info = record["nodeInfo"]
             topic_id = info.get("topicID")
-            if topic_id:
-                confidence = confidence_dict.get(topic_id, 0.5)
-            else:
-                confidence = 0.5  # Default for non-topic nodes
+            concept_id = topic_id or info.get("node_id")
+            confidence = confidence_dict.get(concept_id, 0.5)
 
             if confidence <= 0.5:
                 low_confidence_nodes.append((record, confidence))
@@ -904,7 +798,8 @@ def get_single_node_context(session, graph_id: str, used_nodes: set, confidence_
 
     # Get confidence score (only for Topics)
     topic_id = info.get("topicID")
-    confidence = confidence_dict.get(topic_id, 0.5) if (confidence_dict and topic_id) else 0.5
+    concept_id = topic_id or info.get("node_id")
+    confidence = confidence_dict.get(concept_id, 0.5) if confidence_dict else 0.5
 
     # Format the context based on node type
     node_labels = info.get("node_labels", [])
