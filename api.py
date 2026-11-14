@@ -1,17 +1,22 @@
 import asyncio
-import logging
 import hmac
+import logging
 import os
 import secrets
 import shutil
 import threading
 import uuid
-from typing import Dict, List, Optional
+from typing import Literal
 
 import certifi
 from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pydantic import BaseModel
+from typing_extensions import deprecated
+
+from answer_sandbox import SandboxUnavailable, require_sandbox_ready
 from helpers import (
     chat_generate_conversation_response,
     chat_generate_json,
@@ -29,15 +34,11 @@ from helpers import (
     store_graph_metadata,
     verify_user_answer,
 )
-from langchain.text_splitter import RecursiveCharacterTextSplitter
 from Neo4jHandler import Neo4jHandler
 from pdfparser import PDFParser
-from practice_exam import (generate_practice_exam, grade_practice_exam as grade_exam_service,
-                           GradePracticeExamRequest)
+from practice_exam import GradePracticeExamRequest, generate_practice_exam
+from practice_exam import grade_practice_exam as grade_exam_service
 from upload_parsing import parse_uploaded_pdf
-from answer_sandbox import SandboxUnavailable, require_sandbox_ready
-from pydantic import BaseModel
-from typing_extensions import deprecated
 
 # Load logger
 logger = logging.getLogger(__name__)
@@ -121,11 +122,11 @@ def debug_key():
 @app.post("/process-pdf")
 async def process_pdf(
     file: UploadFile,
-    graph_id: Optional[str] = Query(
+    graph_id: str | None = Query(
         None,
         description="Optional graph ID to update. If not provided, a new graph will be created.",
     ),
-    subject: Optional[str] = Query(
+    subject: str | None = Query(
         None,
         description="Optional subject type: 'math', 'science', 'english', 'history'. If not provided, will be classified from text.",
     ),
@@ -226,8 +227,8 @@ async def process_pdf(
                         logger.info(f"Retrieved existing schema: {global_schema}")
                         # TODO: This schema is no longer being used in the prompt since we switched to structured JSON output, but we can enhance the prompt later by providing a summary of the existing schema to help the model generate compatible updates.
             except Exception as e:
-                logger.error(f"Error checking existing graph: {str(e)}")
-                raise ValueError(f"Error checking existing graph: {str(e)}")
+                logger.error(f"Error checking existing graph: {e!s}")
+                raise ValueError(f"Error checking existing graph: {e!s}")
         else:
             # Generate a new graph ID
             graph_id = str(uuid.uuid4())
@@ -268,8 +269,8 @@ async def process_pdf(
                 f"{len(extracted_images)} image(s)"
             )
         except Exception as e:
-            logger.error(f"Error parsing PDF: {str(e)}")
-            raise ValueError(f"Error parsing PDF: {str(e)}")
+            logger.error(f"Error parsing PDF: {e!s}")
+            raise ValueError(f"Error parsing PDF: {e!s}")
         finally:
             # Remove uploaded file after processing
             try:
@@ -277,7 +278,7 @@ async def process_pdf(
                     os.remove(file_path)
                     logger.info("Uploaded file removed successfully")
             except Exception as cleanup_error:
-                logger.warning(f"Error during file cleanup: {str(cleanup_error)}")
+                logger.warning(f"Error during file cleanup: {cleanup_error!s}")
 
         # If subject not provided, classify from text
         if not subject:
@@ -294,7 +295,7 @@ async def process_pdf(
                 )
                 logger.info(f"Stored subject metadata: {subject} for graph {graph_id}")
             except Exception as e:
-                logger.warning(f"Could not store subject metadata: {str(e)}")
+                logger.warning(f"Could not store subject metadata: {e!s}")
 
         # Split text into chunks
         text_splitter = RecursiveCharacterTextSplitter(
@@ -436,7 +437,7 @@ async def process_pdf(
                     f"Postprocess verification: center_count={center_count}, orphan_count={orphan_count}"
                 )
         except Exception as e:
-            logger.error(f"Error ensuring center-based structure: {str(e)}")
+            logger.error(f"Error ensuring center-based structure: {e!s}")
 
         # Clean up Neo4J
         neo4j_handler.close()
@@ -450,7 +451,7 @@ async def process_pdf(
             store_node_embeddings(graph_id)
             logger.info(f"Embeddings generated successfully for graph {graph_id}")
         except Exception as embedding_error:
-            logger.error(f"Error generating embeddings: {str(embedding_error)}")
+            logger.error(f"Error generating embeddings: {embedding_error!s}")
             # Don't fail the whole request if embedding generation fails
 
         action_type = "updated" if graph_id else "created"
@@ -482,7 +483,7 @@ async def process_pdf(
             if file_path and os.path.exists(file_path):
                 os.remove(file_path)
         except Exception as cleanup_error:
-            logger.error(f"Error during cleanup: {str(cleanup_error)}")
+            logger.error(f"Error during cleanup: {cleanup_error!s}")
 
         return JSONResponse(
             status_code=500,
@@ -577,7 +578,7 @@ async def generate_conversation_response(
             {"status": "success", "message": response, "graph_id": graph_id}
         )
     except Exception as e:
-        logger.error(f"Error generating conversation response: {str(e)}")
+        logger.error(f"Error generating conversation response: {e!s}")
         return JSONResponse(
             status_code=500,
             content={"status": "error", "detail": str(e), "type": type(e).__name__},
@@ -636,7 +637,7 @@ async def chat(
             {"status": "success", "message": response, "graph_id": graph_id}
         )
     except Exception as e:
-        logger.error(f"Error generating chat response: {str(e)}")
+        logger.error(f"Error generating chat response: {e!s}")
         return JSONResponse(
             status_code=500,
             content={"status": "error", "detail": str(e), "type": type(e).__name__},
@@ -829,7 +830,7 @@ async def semantic_search_graph(
     except Exception as e:
         logger.error(f"Error in semantic search: {e}")
         logger.exception("Full traceback:")
-        raise HTTPException(status_code=500, detail=f"Semantic search failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Semantic search failed: {e!s}")
 
 
 @app.post("/generate-embeddings")
@@ -907,21 +908,21 @@ async def gen_questions(
 @app.post("/questions/{graph_id}")
 def get_questions(
     graph_id: str,
-    user_id: Optional[str] = Query(
+    user_id: str | None = Query(
         None, description="Optional user ID to tailor questions to their progress."
     ),
-    mongo_progress: Optional[Dict[str, float]] = Body(
+    mongo_progress: dict[str, float] | None = Body(
         None, embed=True, description="MongoDB confidence scores keyed by concept ID."
     ),
-    length: int = Query(
-        5, enum=[5, 10, 15], description="Number of questions to generate."
+    length: Literal[5, 10, 15] = Query(
+        5, description="Number of questions to generate."
     ),
     use_langchain: bool = Query(True, description="Use LangChain-backed generator."),
-    question_type: Optional[str] = Query(
+    question_type: str | None = Query(
         None,
         description="Filter by question type: 'mcq', 'tf', 'open_ended', or None for random mix.",
     ),
-    format: Optional[str] = Query(
+    format: str | None = Query(
         None,
         description="Alternative parameter name for question_type (same as question_type).",
     ),
@@ -1078,10 +1079,10 @@ def get_questions(
     except HTTPException as he:
         raise he
     except Exception as e:
-        logger.error(f"Error generating questions for graph {graph_id}: {str(e)}")
+        logger.error(f"Error generating questions for graph {graph_id}: {e!s}")
         logger.exception("Full traceback:")
         raise HTTPException(
-            status_code=500, detail=f"Failed to generate questions: {str(e)}"
+            status_code=500, detail=f"Failed to generate questions: {e!s}"
         )
     finally:
         # Only close if we still have a driver (not closed earlier)
@@ -1089,7 +1090,7 @@ def get_questions(
             try:
                 driver.close()
             except Exception as e:
-                logger.warning(f"Error closing driver: {str(e)}")
+                logger.warning(f"Error closing driver: {e!s}")
 
 
 @app.get("/list-graphs")
@@ -1264,7 +1265,7 @@ async def verify_answer(request: VerifyAnswerRequest) -> JSONResponse:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-def require_exam_service(x_practice_exam_token: Optional[str] = Header(None)):
+def require_exam_service(x_practice_exam_token: str | None = Header(None)):
     """Only the authenticated Express service should access private exam keys."""
     expected = os.getenv("PRACTICE_EXAM_SERVICE_TOKEN")
     if not expected:
@@ -1336,7 +1337,7 @@ class QuizClarifyRequest(BaseModel):
 @app.post("/clarify-quiz-question")
 async def clarify_quiz_question(
     request: QuizClarifyRequest,
-    x_quiz_clarify_token: Optional[str] = Header(None),
+    x_quiz_clarify_token: str | None = Header(None),
 ) -> JSONResponse:
     """
     /clarify-quiz-question endpoint - answers a student's clarifying question during a quiz without revealing the answer.

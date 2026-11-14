@@ -17,8 +17,8 @@ async def parse_uploaded_pdf(file: UploadFile, include_page_images=False) -> dic
             with open(path, "wb") as buffer:
                 shutil.copyfileobj(file.file, buffer)
             if include_page_images:
-                import fitz
-                with fitz.open(path) as pdf:
+                import pymupdf
+                with pymupdf.open(path) as pdf:
                     if len(pdf) > 40:
                         raise ValueError('Sample exam exceeds 40 pages; split it before uploading')
                     # Page images already provide the model with scanned text and
@@ -27,7 +27,7 @@ async def parse_uploaded_pdf(file: UploadFile, include_page_images=False) -> dic
                                'tables': [], 'images': []}
                     content['page_images'] = [
                         'data:image/png;base64,' + base64.b64encode(
-                            page.get_pixmap(matrix=fitz.Matrix(3, 3)).tobytes('png')).decode()
+                            page.get_pixmap(matrix=pymupdf.Matrix(3, 3)).tobytes('png')).decode()
                         for page in pdf]
                     return content
             # Preserve the text-only parser used by existing callers.

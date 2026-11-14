@@ -11,18 +11,20 @@ with patch.dict(os.environ, {'OPENAI_API_KEY': 'local-test-placeholder',
                             'NEO4J_URI': 'bolt://127.0.0.1:7688',
                             'NEO4J_USERNAME': 'neo4j', 'NEO4J_PASSWORD': 'local-test'}):
     import api
-from fastapi import HTTPException, UploadFile
-from tests.test_practice_exam import graph, exam
-from upload_parsing import parse_uploaded_pdf
 from pathlib import Path
+
+from fastapi import HTTPException, UploadFile
+
+from tests.test_practice_exam import exam, graph
+from upload_parsing import parse_uploaded_pdf
 
 
 class EndpointTests(unittest.TestCase):
     def test_image_assisted_sample_does_not_use_document_ai(self):
-        import fitz
-        document = fitz.open()
+        import pymupdf
+        document = pymupdf.open()
         page = document.new_page(width=612, height=792)
-        page.draw_rect(fitz.Rect(0, 0, 306, 792), color=(0, 0, 0), fill=(0, 0, 0))
+        page.draw_rect(pymupdf.Rect(0, 0, 306, 792), color=(0, 0, 0), fill=(0, 0, 0))
         page.insert_text((325, 50), 'Explain the diagram')
         data = document.tobytes()
         document.close()
@@ -33,14 +35,14 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(len(result['page_images']), 1)
 
     def test_page_limit_is_checked_before_parsing_or_rendering(self):
-        import fitz
-        document = fitz.open()
+        import pymupdf
+        document = pymupdf.open()
         for _ in range(41):
             document.new_page()
         data = document.tobytes()
         document.close()
         with patch('upload_parsing.PDFParser.extract_content', side_effect=AssertionError('Unexpected parsing')), \
-             patch.object(fitz.Page, 'get_pixmap', side_effect=AssertionError('Unexpected rendering')):
+             patch.object(pymupdf.Page, 'get_pixmap', side_effect=AssertionError('Unexpected rendering')):
             with self.assertRaisesRegex(ValueError, '40 pages'):
                 asyncio.run(parse_uploaded_pdf(
                     UploadFile(filename='long.pdf', file=io.BytesIO(data)), include_page_images=True))

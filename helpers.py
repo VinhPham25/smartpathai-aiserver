@@ -12,12 +12,13 @@ import neo4j
 import numpy as np
 import openai
 from dotenv import load_dotenv
-from langchain.prompts import ChatPromptTemplate
+from langchain_core.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
 from neo4j import GraphDatabase
-from Neo4jHandler import Neo4jHandler
 from openai import AsyncOpenAI
 from typing_extensions import deprecated
+
+from Neo4jHandler import Neo4jHandler
 
 # Load environment variables
 ENV_PATH = os.path.join(os.path.dirname(__file__), ".env")
