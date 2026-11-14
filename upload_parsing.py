@@ -16,17 +16,20 @@ async def parse_uploaded_pdf(file: UploadFile, include_page_images=False) -> dic
         def parse():
             with open(path, "wb") as buffer:
                 shutil.copyfileobj(file.file, buffer)
-            # Exam titles, instructions and shared stems often sit in page margins.
-            content = PDFParser(path, header_height=0, footer_height=0).extract_content()
             if include_page_images:
                 import fitz
                 with fitz.open(path) as pdf:
                     if len(pdf) > 40:
                         raise ValueError('Sample exam exceeds 40 pages; split it before uploading')
-                    content['text'] = [f'PDF PAGE {page.number + 1}\n{page.get_text()}' for page in pdf]
+                    # Page images already provide the model with scanned text and
+                    # diagrams. Do not run a separate OCR pass or require GCP.
+                    content = {'text': [f'PDF PAGE {page.number + 1}\n{page.get_text()}' for page in pdf],
+                               'tables': [], 'images': []}
                     content['page_images'] = [
                         'data:image/png;base64,' + base64.b64encode(
                             page.get_pixmap(matrix=fitz.Matrix(3, 3)).tobytes('png')).decode()
                         for page in pdf]
-            return content
+                    return content
+            # Preserve the text-only parser used by existing callers.
+            return PDFParser(path, header_height=0, footer_height=0).extract_content()
         return await asyncio.get_running_loop().run_in_executor(None, parse)

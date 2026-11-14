@@ -88,6 +88,9 @@ compares sets, independent of selection order. The UI supports grouped controls 
 
 The AI server needs `OPENAI_API_KEY`, `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`
 and `PRACTICE_EXAM_SERVICE_TOKEN`. Set the same service token in Express.
+Generation requires a healthy OS sandbox as described in `ANSWER_SANDBOX.md`
+(Landlock and libseccomp on Linux, `sandbox-exec` on macOS). Readiness is checked before model
+calls and reported at `/health`; unavailable execution returns 503. There is no unisolated fallback.
 `PRACTICE_EXAM_MODEL` optionally overrides the model. `OPENAI_API_BASE_URL` routes calls
 through an OpenAI-compatible test bridge when configured.
 

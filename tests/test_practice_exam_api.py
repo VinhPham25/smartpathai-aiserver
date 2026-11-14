@@ -18,6 +18,50 @@ from pathlib import Path
 
 
 class EndpointTests(unittest.TestCase):
+    def test_image_assisted_sample_does_not_use_document_ai(self):
+        import fitz
+        document = fitz.open()
+        page = document.new_page(width=612, height=792)
+        page.draw_rect(fitz.Rect(0, 0, 306, 792), color=(0, 0, 0), fill=(0, 0, 0))
+        page.insert_text((325, 50), 'Explain the diagram')
+        data = document.tobytes()
+        document.close()
+        with patch('upload_parsing.PDFParser.extract_content', side_effect=AssertionError('Unexpected OCR')):
+            result = asyncio.run(parse_uploaded_pdf(
+                UploadFile(filename='diagram.pdf', file=io.BytesIO(data)), include_page_images=True))
+        self.assertIn('Explain the diagram', result['text'][0])
+        self.assertEqual(len(result['page_images']), 1)
+
+    def test_page_limit_is_checked_before_parsing_or_rendering(self):
+        import fitz
+        document = fitz.open()
+        for _ in range(41):
+            document.new_page()
+        data = document.tobytes()
+        document.close()
+        with patch('upload_parsing.PDFParser.extract_content', side_effect=AssertionError('Unexpected parsing')), \
+             patch.object(fitz.Page, 'get_pixmap', side_effect=AssertionError('Unexpected rendering')):
+            with self.assertRaisesRegex(ValueError, '40 pages'):
+                asyncio.run(parse_uploaded_pdf(
+                    UploadFile(filename='long.pdf', file=io.BytesIO(data)), include_page_images=True))
+
+    def test_sandbox_outage_is_503_instead_of_empty_exam_success(self):
+        upload = UploadFile(filename='sample.pdf', file=io.BytesIO(b'%PDF-test'))
+        with patch.object(api, 'parse_uploaded_pdf', new=AsyncMock(return_value={'text': ['sample']})), \
+             patch.object(api, 'showGraph', return_value=graph()), \
+             patch.object(api, 'generate_practice_exam', side_effect=api.SandboxUnavailable('not ready')):
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(api.generate_practice_exam_endpoint('owned-graph', upload))
+        self.assertEqual(raised.exception.status_code, 503)
+
+    def test_health_reports_sandbox_readiness(self):
+        with patch.object(api, 'require_sandbox_ready'):
+            self.assertEqual(api.health(), {'status': 'ok'})
+        with patch.object(api, 'require_sandbox_ready', side_effect=api.SandboxUnavailable('not ready')):
+            with self.assertRaises(HTTPException) as raised:
+                api.health()
+        self.assertEqual(raised.exception.status_code, 503)
+
     def test_sample_pdf_preserves_heading_and_instructions(self):
         fixture = Path(__file__).parent / 'fixtures/practice_exam/chem_practice_exam.pdf'
         with fixture.open('rb') as stream:

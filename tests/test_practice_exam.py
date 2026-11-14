@@ -90,6 +90,25 @@ class FakeModel:
 
 
 class PracticeExamTests(unittest.TestCase):
+    def test_unavailable_sandbox_fails_before_model_calls(self):
+        with patch.object(pe, 'require_sandbox_ready', side_effect=pe.SandboxUnavailable('not ready')), \
+             patch.object(pe, '_llm') as model:
+            with self.assertRaises(pe.SandboxUnavailable):
+                pe.generate_practice_exam(graph(), 'sample')
+        model.assert_not_called()
+
+    def test_runtime_sandbox_failure_does_not_retry_generation(self):
+        model = Mock()
+        model.bind_tools.return_value = model
+        model.invoke.return_value = AIMessage(content='', tool_calls=[{
+            'id': 'execution', 'name': 'execute_python', 'args': {'code': 'answer = 42'}}])
+        with patch.object(pe, '_llm', return_value=model), \
+             patch.object(pe, 'execute_python', return_value={
+                 'ok': False, 'unavailable': True, 'error': 'OS isolation failed'}) as execute:
+            with self.assertRaises(pe.SandboxUnavailable):
+                pe._generate_question(blueprint().sections[0].questions[0], 'Generate')
+        execute.assert_called_once()
+
     def test_graph_keeps_subject_specific_neighbors_and_excludes_private_metadata(self):
         nodes, relationships = pe.graph_material(graph())
         context = pe._question_context(['n1'], nodes, relationships)
@@ -358,6 +377,43 @@ class PracticeExamTests(unittest.TestCase):
         invalid.parts[1].choices[2] = '2 M'
         with self.assertRaises(ValueError):
             pe.validate_question(invalid, blueprint().sections[0].questions[0], ['topic-molarity'])
+
+    def test_choice_grading_preserves_case_but_true_false_ignores_it(self):
+        for kind in ('mcq', 'binary', 'tf'):
+            value = exam()
+            part = value.sections[0].questions[0].parts[1]
+            part.type = kind
+            part.choices = ['CO', 'Co', 'C', 'O'] if kind == 'mcq' else ['CO', 'Co']
+            part.answer = 'CO'
+            if kind == 'tf':
+                part.choices, part.answer = None, 'True'
+            for submitted, expected in ([('true', 3)] if kind == 'tf' else [('Co', 0), ('CO', 3)]):
+                with self.subTest(kind=kind, submitted=submitted):
+                    result = asyncio.run(pe.grade_practice_exam(pe.GradePracticeExamRequest(
+                        exam=value, answers=[pe.SubmittedAnswer(part_id=part.id, user_answer=submitted)])))
+                    self.assertEqual(result['score'], expected)
+
+    def test_binary_generation_does_not_collapse_case_distinct_labels(self):
+        b = blueprint()
+        slot = b.sections[0].questions[0]
+        slot.parts = slot.parts[:1]
+        slot.parts[0].type = 'binary'
+        slot.parts[0].response_options = ['CO', 'Co']
+        for answer in ('CO', 'Co', 'co'):
+            content = pe._question_schema(slot)(stem='', **{slot.parts[0].id: pe._PartContent(
+                prompt='Choose the correct chemical symbol.', answer=answer,
+                explanation='Use case-sensitive chemical notation.', rubric='Exact choice')})
+            with self.subTest(answer=answer), \
+                 patch.object(pe, 'extract_exam_format', return_value=b), \
+                 patch.object(pe, '_map_questions', return_value={'q1': ['n1']}), \
+                 patch.object(pe, '_generate_question', return_value=content):
+                result = pe.generate_practice_exam(graph(), 'sample')
+                generated = result['exam']['sections'][0]['questions'][0]
+                if answer == 'co':
+                    self.assertTrue(generated['error'])
+                else:
+                    self.assertIsNone(generated['error'])
+                    self.assertEqual(generated['parts'][0]['answer'], answer)
 
     def test_grouped_true_false_items_remain_individually_answerable(self):
         b = blueprint()

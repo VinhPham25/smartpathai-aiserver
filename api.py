@@ -37,6 +37,7 @@ from pdfparser import PDFParser
 from practice_exam import (generate_practice_exam, grade_practice_exam as grade_exam_service,
                            GradePracticeExamRequest)
 from upload_parsing import parse_uploaded_pdf
+from answer_sandbox import SandboxUnavailable, require_sandbox_ready
 from pydantic import BaseModel
 from typing_extensions import deprecated
 
@@ -51,6 +52,16 @@ os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 # Initialize FastAPI app
 app = FastAPI()
+
+
+@app.get('/health')
+def health():
+    try:
+        require_sandbox_ready()
+    except SandboxUnavailable as exc:
+        logger.error('Practice exam sandbox is unavailable: %s', exc)
+        raise HTTPException(status_code=503, detail='Practice exam execution service is unavailable')
+    return {'status': 'ok'}
 
 # Configure CORS
 cors_allow_origins = [
@@ -1295,6 +1306,9 @@ async def generate_practice_exam_endpoint(
         return JSONResponse({"status": "success", **result})
     except HTTPException:
         raise
+    except SandboxUnavailable as exc:
+        logger.error('Practice exam sandbox is unavailable: %s', exc)
+        raise HTTPException(status_code=503, detail='Practice exam execution service is unavailable')
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except Exception:

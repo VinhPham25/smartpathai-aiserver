@@ -12,33 +12,73 @@ another LLM doing mental math. This module instead:
 Practice exam generation uses run_code(structured=True) to construct and return checked question data. verify_answer()
 retains the standalone scalar evaluation workflow used by scripts/eval_answer_sandbox.py.
 
-Sandbox model (best effort, not an OS-level jail):
+Execution boundary:
     - static AST check: only allow-listed imports, no dunder access, no string literals
       except as symbol names or data in the final structured output assignment,
       no eval/exec/open/getattr-style builtins
-    - restricted builtins + import hook inside the child process
+    - restricted builtins + math-only import facades inside the child process
     - separate `python -I` process, empty environment (no API keys), temp working dir,
       hard timeout, capped output
-For production, run the child in a container/gVisor/e2b-style sandbox as well.
+    - mandatory OS isolation: Landlock/seccomp on Linux, sandbox-exec on macOS;
+      no application files or host network, and no unisolated fallback
 """
 
 import ast
+import importlib.util
 import json
 import logging
 import math
 import os
 import re
+import selectors
+import shutil
+import signal
+import site
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, asdict
+from functools import lru_cache
+from pathlib import Path
 from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_MODULES = {"math", "cmath", "fractions", "decimal", "statistics", "itertools", "sympy"}
+ALLOWED_MEMBERS = {
+    'math': '''acos acosh asin asinh atan atan2 atanh cbrt ceil comb copysign cos cosh degrees
+        dist e erf erfc exp exp2 expm1 fabs factorial floor fmod frexp fsum gamma gcd hypot inf
+        isclose isfinite isinf isnan isqrt lcm ldexp lgamma log log10 log1p log2 modf nan
+        nextafter perm pi pow prod radians remainder sin sinh sqrt tan tanh tau trunc ulp''',
+    'cmath': '''acos acosh asin asinh atan atanh cos cosh e exp inf infj isclose isfinite
+        isinf isnan log log10 nan nanj phase pi polar rect sin sinh sqrt tan tanh tau''',
+    'fractions': 'Fraction',
+    'decimal': '''Decimal Context getcontext localcontext ROUND_CEILING ROUND_DOWN
+        ROUND_FLOOR ROUND_HALF_DOWN ROUND_HALF_EVEN ROUND_HALF_UP ROUND_UP ROUND_05UP''',
+    'statistics': '''mean fmean geometric_mean harmonic_mean median median_low median_high
+        median_grouped mode multimode quantiles pstdev pvariance stdev variance covariance
+        correlation linear_regression NormalDist StatisticsError''',
+    'itertools': '''accumulate chain combinations combinations_with_replacement compress
+        count cycle dropwhile filterfalse groupby islice pairwise permutations product
+        repeat starmap takewhile tee zip_longest''',
+    'sympy': '''Symbol symbols Dummy Function MatrixSymbol Matrix ImmutableMatrix
+        SparseMatrix Identity ZeroMatrix OneMatrix BlockMatrix MatMul MatAdd Transpose
+        Inverse Determinant Trace Integer Rational Float Number pi E I oo nan true false
+        Eq Ne Lt Le Gt Ge And Or Not Piecewise simplify expand factor cancel together
+        apart collect trigsimp powsimp powdenest radsimp nsimplify sqrt root real_root
+        Abs sign ceiling floor Max Min exp log ln sin cos tan cot sec csc asin acos atan
+        atan2 acot sinh cosh tanh asinh acosh atanh re im conjugate arg diff integrate
+        limit series summation product Sum Product Integral Derivative Limit solve
+        solveset linsolve nonlinsolve nsolve dsolve linear_eq_to_matrix solve_linear_system
+        reduce_inequalities Poly degree resultant discriminant div rem quo gcd lcm
+        invert mod_inverse factorint isprime primerange fibonacci factorial binomial
+        gamma erf det trace eye zeros ones diag GramSchmidt kronecker_product
+        FiniteSet Interval Union Intersection Complement EmptySet UniversalSet latex N''',
+}
+ALLOWED_MEMBERS = {name: members.split() for name, members in ALLOWED_MEMBERS.items()}
+ALLOWED_MODULES = set(ALLOWED_MEMBERS)
 BLOCKED_NAMES = {
     "eval", "exec", "compile", "open", "input", "breakpoint", "help", "exit", "quit",
     "globals", "locals", "vars", "dir", "getattr", "setattr", "delattr", "hasattr",
@@ -70,6 +110,10 @@ Status = Literal["match", "mismatch", "not_applicable", "error"]
 
 class UnsafeCode(ValueError):
     pass
+
+
+class SandboxUnavailable(RuntimeError):
+    """The execution boundary cannot be established; retrying model output cannot fix it."""
 
 
 def check_code(code: str, *, structured: bool = False) -> None:
@@ -132,11 +176,11 @@ def check_code(code: str, *, structured: bool = False) -> None:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
             for name in names:
-                if name.split(".")[0] not in ALLOWED_MODULES:
+                if name not in ALLOWED_MODULES or getattr(node, 'level', 0):
                     raise UnsafeCode(f"import of '{name}' is not allowed")
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:
-                    if alias.name == "*" or alias.name in BLOCKED_NAMES:
+                    if alias.name not in ALLOWED_MEMBERS[node.module]:
                         raise UnsafeCode(f"import of '{alias.name}' is not allowed")
         elif isinstance(node, ast.Name) and node.id in BLOCKED_NAMES:
             raise UnsafeCode(f"use of '{node.id}' is not allowed")
@@ -173,18 +217,141 @@ def _call_name(func: ast.AST) -> str:
 # Sandboxed execution
 # ---------------------------------------------------------------------------
 
+# Linux restricts the existing process without user namespaces or writable mounts.
+# This bootstrap also protects direct diagnostic programs used by boundary tests.
+_LINUX_BOOTSTRAP = r"""
+import ctypes, errno, json, math, os, resource, sys
+try:
+    policy = json.loads(sys.argv[1])
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+    cpu_seconds = max(1, math.ceil(policy['timeout']))
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds + 1))
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    # Landlock syscall numbers are shared by Linux x86-64 and aarch64.
+    if os.uname().machine not in ('x86_64', 'aarch64'):
+        raise RuntimeError('Unsupported Linux sandbox architecture')
+    abi = libc.syscall(444, 0, 0, 1)  # landlock_create_ruleset: VERSION
+    if abi < 1:
+        raise RuntimeError('The Linux kernel must enable Landlock')
+    class Ruleset(ctypes.Structure):
+        _fields_ = [('handled_access_fs', ctypes.c_uint64)]
+    class PathRule(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [('allowed_access', ctypes.c_uint64), ('parent_fd', ctypes.c_int32)]
+    handled = (1 << 13) - 1
+    if abi >= 2:
+        handled |= 1 << 13  # REFER
+    if abi >= 3:
+        handled |= 1 << 14  # TRUNCATE
+    if abi >= 5:
+        handled |= 1 << 15  # IOCTL_DEV
+    attr = Ruleset(handled)
+    ruleset = libc.syscall(444, ctypes.byref(attr), ctypes.sizeof(attr), 0)
+    if ruleset < 0:
+        raise OSError(ctypes.get_errno(), 'Could not create Landlock ruleset')
+    try:
+        for path in policy['read_paths']:
+            fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            try:
+                # Read files/directories only. No path receives write, create,
+                # rename, truncate or device-ioctl permission, including /tmp.
+                access = (1 << 2) | ((1 << 3) if os.path.isdir(path) else 0)
+                rule = PathRule(access, fd)
+                if libc.syscall(445, ruleset, 1, ctypes.byref(rule), 0) < 0:
+                    raise OSError(ctypes.get_errno(), 'Could not add Landlock path rule')
+            finally:
+                os.close(fd)
+        if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+            raise OSError(ctypes.get_errno(), 'Could not set no-new-privileges')
+        if libc.syscall(446, ruleset, 0) < 0:
+            raise OSError(ctypes.get_errno(), 'Could not enforce Landlock ruleset')
+    finally:
+        os.close(ruleset)
+    seccomp = ctypes.CDLL('libseccomp.so.2')
+    seccomp.seccomp_init.argtypes = [ctypes.c_uint32]
+    seccomp.seccomp_init.restype = ctypes.c_void_p
+    seccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+    seccomp.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
+    class ArgumentComparison(ctypes.Structure):
+        _fields_ = [('arg', ctypes.c_uint), ('op', ctypes.c_int),
+                    ('mask', ctypes.c_uint64), ('value', ctypes.c_uint64)]
+    seccomp.seccomp_rule_add_array.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int,
+                                              ctypes.c_uint, ctypes.POINTER(ArgumentComparison)]
+    seccomp.seccomp_load.argtypes = [ctypes.c_void_p]
+    seccomp.seccomp_release.argtypes = [ctypes.c_void_p]
+    context = seccomp.seccomp_init(0x50000 | errno.EPERM)  # Default deny
+    if not context:
+        raise RuntimeError('Could not initialize sandbox syscall filter')
+    try:
+        for name in ('read', 'write', 'readv', 'writev', 'close', 'close_range', 'fstat',
+                     'newfstatat', 'stat', 'lstat', 'statx', 'access', 'faccessat', 'faccessat2',
+                     'readlink', 'readlinkat', 'getdents', 'getdents64', 'lseek', 'pread64',
+                     'fcntl', 'dup', 'dup2', 'dup3', 'pipe', 'pipe2', 'poll', 'ppoll', 'select',
+                     'pselect6', 'epoll_create', 'epoll_create1', 'epoll_ctl', 'epoll_wait',
+                     'epoll_pwait', 'mmap', 'mprotect', 'munmap', 'mremap', 'madvise', 'brk',
+                     'futex', 'futex_waitv', 'rseq', 'membarrier', 'set_robust_list',
+                     'clock_gettime', 'clock_getres', 'gettimeofday', 'time', 'nanosleep',
+                     'clock_nanosleep', 'sched_yield', 'sched_getaffinity', 'getcpu',
+                     'rt_sigaction', 'rt_sigprocmask', 'rt_sigreturn', 'sigaltstack',
+                     'getpid', 'getppid', 'gettid', 'getuid', 'geteuid', 'getgid', 'getegid',
+                     'getgroups', 'getrlimit', 'getrusage', 'uname', 'getrandom', 'sysinfo',
+                     'getcwd', 'arch_prctl', 'exit', 'exit_group'):
+            number = seccomp.seccomp_syscall_resolve_name(name.encode('ascii'))
+            if number >= 0 and seccomp.seccomp_rule_add(context, 0x7fff0000, number, 0) != 0:
+                raise RuntimeError('Could not allow sandbox syscall ' + name)
+        # Keep all file opens read-only, including on older Landlock ABIs.
+        write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+        write_flags |= getattr(os, 'O_TMPFILE', 0) & ~os.O_DIRECTORY
+        for name, argument in (('open', 1), ('openat', 2)):
+            number = seccomp.seccomp_syscall_resolve_name(name.encode('ascii'))
+            comparison = ArgumentComparison(argument, 7, write_flags, 0)  # MASKED_EQ
+            if number >= 0 and seccomp.seccomp_rule_add_array(
+                    context, 0x7fff0000, number, 1, ctypes.byref(comparison)) != 0:
+                raise RuntimeError('Could not restrict file opens')
+        number = seccomp.seccomp_syscall_resolve_name(b'prlimit64')
+        comparisons = (ArgumentComparison * 2)(ArgumentComparison(0, 4, 0, 0),
+                                               ArgumentComparison(2, 4, 0, 0))
+        if number >= 0 and seccomp.seccomp_rule_add_array(
+                context, 0x7fff0000, number, 2, comparisons) != 0:
+            raise RuntimeError('Could not restrict resource-limit queries')
+        if seccomp.seccomp_load(context) != 0:
+            raise RuntimeError('Could not activate sandbox syscall filter')
+    finally:
+        seccomp.seccomp_release(context)
+except Exception as exc:
+    print('Sandbox unavailable: ' + str(exc), file=sys.stderr)
+    sys.exit(78)
+program = sys.argv[2]
+sys.argv = ['-c', *sys.argv[3:]]
+exec(compile(program, '<sandbox>', 'exec'), {'__name__': '__main__'})
+"""
+
 # Runs inside the child process. Reads the program from stdin, executes it with
 # restricted builtins and an allow-listed import hook, and prints the answer as JSON.
 _CHILD = r"""
-import builtins, json, sys
-ALLOWED = set(json.loads(sys.argv[1]))
+import builtins, importlib, json, math, resource, sys, types
+if sys.platform != 'linux':
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
+    cpu_seconds = max(1, math.ceil(float(sys.argv[4])))
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds + 1))
+ALLOWED = json.loads(sys.argv[1])
 SAFE = json.loads(sys.argv[2])
 code = sys.stdin.buffer.read().decode('utf-8')  # -I ignores PYTHONIOENCODING; don't use the locale codec
-real_import = builtins.__import__
+facades = {}
 def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
-    if level != 0 or name.split('.')[0] not in ALLOWED:
+    if level != 0 or name not in ALLOWED or any(item not in ALLOWED[name] for item in (fromlist or ())):
         raise ImportError('import of ' + name + ' is not allowed')
-    return real_import(name, globals, locals, fromlist, level)
+    if name not in facades:
+        module = importlib.import_module(name)
+        facades[name] = types.SimpleNamespace(**{
+            member: getattr(module, member) for member in ALLOWED[name] if hasattr(module, member)
+        })
+    return facades[name]
 safe = {n: getattr(builtins, n) for n in SAFE}
 safe['__import__'] = guarded_import
 env = {'__builtins__': safe, '__name__': '__sandbox__'}
@@ -201,16 +368,18 @@ except AssertionError as exc:
     sys.exit(1)
 ans = env['answer']
 numeric = None
-try:
-    numeric = complex(ans)
-except Exception:
-    try:
-        import sympy
-        numeric = complex(sympy.N(ans))
-    except Exception:
-        numeric = None
+if sys.argv[3] != 'structured':
+    from decimal import Decimal
+    from fractions import Fraction
+    import sympy
+    if isinstance(ans, (int, float, complex, Decimal, Fraction)) or (
+            isinstance(ans, sympy.Expr) and ans.is_number is True):
+        try:
+            numeric = complex(ans)
+        except (TypeError, ValueError, OverflowError):
+            pass
 if numeric is not None:
-    if abs(numeric.imag) <= 1e-12 * max(1.0, abs(numeric.real)):
+    if math.isfinite(numeric.real) and math.isfinite(numeric.imag) and abs(numeric.imag) <= 1e-12 * max(1.0, abs(numeric.real)):
         numeric = numeric.real
     else:
         numeric = None
@@ -226,6 +395,99 @@ class RunResult:
     numeric: Optional[float] = None
     error: Optional[str] = None
     value: object = None
+    unavailable: bool = False
+
+
+def _runtime_paths():
+    """Only interpreter/dependency trees are readable; the checkout is never mounted."""
+    paths = {sys.prefix, sys.base_prefix, *site.getsitepackages()}
+    paths.update(p for p in sys.path if p and 'site-packages' in Path(p).parts)
+    for name in ('sympy', 'mpmath'):
+        spec = importlib.util.find_spec(name)
+        if spec and spec.origin:
+            paths.add(str(Path(spec.origin).parent))
+    return sorted({str(Path(p).resolve()) for p in paths if Path(p).is_dir()})
+
+
+def _sandbox_command(command, workdir, *, timeout=TIMEOUT_SECONDS):
+    paths = _runtime_paths()
+    if sys.platform == 'darwin':
+        executable = shutil.which('sandbox-exec')
+        if executable:
+            reads = paths + ['/System/Library', '/usr/lib', '/dev/null', '/dev/random', '/dev/urandom']
+            # dyld/Python open ancestor directories while resolving runtime paths.
+            # Literal rules permit those directories without exposing their files.
+            parents = sorted({str(parent) for path in [*reads, workdir] for parent in Path(path).parents})
+            profile = ('(version 1) (deny default) (allow process-exec) (allow sysctl-read) '
+                       '(allow file-read-metadata) (allow signal (target self)) '
+                       '(allow file-read* ' + ' '.join('(subpath ' + json.dumps(p) + ')' for p in reads) + ') '
+                       '(allow file-read* ' + ' '.join('(literal ' + json.dumps(p) + ')' for p in parents) + ') '
+                       '(allow file-read* (subpath ' + json.dumps(str(Path(workdir).resolve())) + '))')
+            return [executable, '-p', profile, *command]
+    elif sys.platform == 'linux':
+        roots = {p for p in ['/usr', '/lib', '/lib64', '/etc/ld.so.cache',
+                            '/dev/null', '/dev/random', '/dev/urandom', *paths] if Path(p).exists()}
+        policy = json.dumps({'read_paths': sorted(roots), 'timeout': timeout})
+        return [command[0], '-I', '-B', '-c', _LINUX_BOOTSTRAP, policy, command[3], *command[4:]]
+    raise SandboxUnavailable('OS sandbox unavailable: use Landlock/seccomp on Linux or sandbox-exec on macOS')
+
+
+def _capture_bounded(command, code, *, workdir, env, timeout, output_limit):
+    """Drain both pipes while enforcing one byte budget, including diagnostics."""
+    buffers = {'stdout': bytearray(), 'stderr': bytearray()}
+    pending = memoryview(code.encode('utf-8'))
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          cwd=workdir, env=env, start_new_session=True) as proc:
+        completed = False
+        try:
+            with selectors.DefaultSelector() as selector:
+                for name in buffers:
+                    stream = getattr(proc, name)
+                    os.set_blocking(stream.fileno(), False)
+                    selector.register(stream, selectors.EVENT_READ, name)
+                os.set_blocking(proc.stdin.fileno(), False)
+                if pending:
+                    selector.register(proc.stdin, selectors.EVENT_WRITE, 'stdin')
+                else:
+                    proc.stdin.close()
+                size = 0
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    for key, _ in selector.select(remaining):
+                        if key.data == 'stdin':
+                            try:
+                                pending = pending[os.write(key.fd, pending[:8192]):]
+                            except BrokenPipeError:
+                                pending = memoryview(b'')
+                            if not pending:
+                                selector.unregister(key.fileobj)
+                                key.fileobj.close()
+                        else:
+                            data = os.read(key.fd, 8192)
+                            if not data:
+                                selector.unregister(key.fileobj)
+                                key.fileobj.close()
+                            else:
+                                size += len(data)
+                                if size > output_limit:
+                                    raise ValueError('program output is too large')
+                                buffers[key.data].extend(data)
+                proc.wait(timeout=max(0, deadline - time.monotonic()))
+                completed = True
+        finally:
+            # Kill the entire execution group on timeout/output overflow, even if
+            # the original process has exited while a descendant holds its pipes.
+            if not completed:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            proc.wait()
+    return subprocess.CompletedProcess(command, proc.returncode,
+        buffers['stdout'].decode('utf-8', 'replace'), buffers['stderr'].decode('utf-8', 'replace'))
 
 
 def run_code(code: str, timeout: float = TIMEOUT_SECONDS, *, structured: bool = False) -> RunResult:
@@ -245,22 +507,26 @@ def run_code(code: str, timeout: float = TIMEOUT_SECONDS, *, structured: bool = 
 
     # Empty environment: the child must not see OPENAI_API_KEY, Neo4j credentials, etc.
     child_env = {"PYTHONIOENCODING": "utf-8"}
-    if os.name == "nt":  # Windows needs these to start a Python process at all.
-        child_env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", r"C:\Windows")
     with tempfile.TemporaryDirectory() as workdir:
         try:
-            proc = subprocess.run(
-                [sys.executable, "-I", "-c", _CHILD,
-                 json.dumps(sorted(ALLOWED_MODULES)), json.dumps(SAFE_BUILTINS),
-                 'structured' if structured else 'scalar'],
-                input=code, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
-                cwd=workdir, env=child_env,
-            )
+            command = _sandbox_command([sys.executable, '-I', '-c', _CHILD,
+                json.dumps(ALLOWED_MEMBERS), json.dumps(SAFE_BUILTINS),
+                'structured' if structured else 'scalar', str(timeout)], workdir, timeout=timeout)
+            proc = _capture_bounded(command, code, workdir=workdir, env=child_env, timeout=timeout,
+                                    output_limit=80_000 if structured else MAX_OUTPUT_CHARS)
         except subprocess.TimeoutExpired:
             return RunResult(ok=False, error=f"timed out after {timeout}s")
+        except (OSError, SandboxUnavailable) as exc:
+            return RunResult(ok=False, error=str(exc), unavailable=True)
+        except ValueError as exc:
+            return RunResult(ok=False, error=str(exc))
 
+    if proc.returncode == 78:
+        return RunResult(ok=False, error=proc.stderr.strip()[:MAX_OUTPUT_CHARS], unavailable=True)
+    if proc.returncode in (-signal.SIGXCPU, 128 + signal.SIGXCPU):
+        return RunResult(ok=False, error=f'timed out after {timeout}s (CPU limit)')
     if proc.returncode != 0:
-        last = (proc.stderr or "").strip().splitlines()[-1:] or ["unknown error"]
+        last = (proc.stderr or "").strip().splitlines()[-1:] or [f"sandbox process exited with status {proc.returncode}"]
         return RunResult(ok=False, error=last[0][:MAX_OUTPUT_CHARS])
     try:
         line = proc.stdout.strip().splitlines()[-1]
@@ -270,6 +536,14 @@ def run_code(code: str, timeout: float = TIMEOUT_SECONDS, *, structured: bool = 
     except (ValueError, IndexError):
         return RunResult(ok=False, error="program produced no answer")
     return RunResult(ok=True, answer=out["answer"], numeric=out["numeric"], value=out.get('value'))
+
+
+@lru_cache(maxsize=1)
+def require_sandbox_ready():
+    """Cache successful readiness only; unavailable execution never reaches a model."""
+    result = run_code('answer = 1')
+    if not result.ok or result.numeric != 1:
+        raise SandboxUnavailable(result.error or 'Sandbox readiness check failed')
 
 
 # ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
+from answer_sandbox import SandboxUnavailable, require_sandbox_ready
 
 QuestionType = Literal['mcq', 'tf', 'binary', 'multi_select', 'short_answer', 'long_answer', 'numeric']
 logger = logging.getLogger(__name__)
@@ -234,6 +235,16 @@ def _solution(content, question_type):
             if value['answer'] not in ('True', 'False'):
                 raise ValueError('True/false answers must be True or False')
     return value
+
+
+def _binary_answer(answer, choices):
+    answer = answer.strip()
+    if answer in choices:
+        return answer
+    matches = [choice for choice in choices if choice.casefold() == answer.casefold()]
+    if len(matches) != 1:
+        raise ValueError('Binary answer must unambiguously match a printed response label')
+    return matches[0]
 
 
 class _Mapping(Schema):
@@ -541,6 +552,7 @@ def execute_python(code: str) -> dict:
     The LAST statement must be answer = {...}; no print or assert after it.
     For exploration, a numeric/tuple result is also accepted; it does not submit a question.
     Imports: math, cmath, fractions, decimal, statistics, itertools, sympy.
+    Only curated math exports are available; no submodule imports or host modules.
     Each call starts fresh: include all imports and variables. Timeout 10 seconds, code 32,000 chars.
     Strings and f-strings are allowed in the FINAL answer dictionary only, and strings as symbol
     names. Use raw f-strings with str(...) or sympy.latex(...), never string concatenation (+)
@@ -550,7 +562,8 @@ def execute_python(code: str) -> dict:
     """
     from answer_sandbox import run_code
     result = run_code(code, structured=True)
-    return {'ok': result.ok, 'answer': result.answer, 'value': result.value, 'error': result.error}
+    return {'ok': result.ok, 'answer': result.answer, 'value': result.value,
+            'error': result.error, 'unavailable': result.unavailable}
 
 
 def _generate_question(slot, prompt):
@@ -570,14 +583,15 @@ def _generate_question(slot, prompt):
         args = call['args']
         result = (execute_python(args['code']) if set(args) == {'code'} and isinstance(args['code'], str)
                   else {'ok': False, 'error': 'Provide a single code string'})
+        if result.get('unavailable'):
+            raise SandboxUnavailable(result.get('error') or 'Sandbox execution is unavailable')
         if result['ok'] and isinstance(result.get('value'), dict):
             try:
                 content = schema.model_validate(result['value'])
                 for part in slot.parts:
                     _solution(getattr(content, part.id), part.type)
-                    if part.type == 'binary' and getattr(content, part.id).answer.strip().casefold() not in (
-                            c.casefold() for c in part.response_options):
-                        raise ValueError('Binary answer must match response_options')
+                    if part.type == 'binary':
+                        _binary_answer(getattr(content, part.id).answer, part.response_options)
                 if slot.shared_context.strip() and not content.stem.strip():
                     raise ValueError('Missing shared scenario')
                 if any(ord(c) < 32 and c not in '\n\t\r' for c in content.stem):
@@ -592,6 +606,7 @@ def _generate_question(slot, prompt):
 
 
 def generate_practice_exam(graph: dict, exam_text: str, page_images=None) -> dict:
+    require_sandbox_ready()
     blueprint = extract_exam_format(exam_text, page_images)
     logger.info('Practice exam blueprint: %s sections, %s questions, %s answerable items',
                 len(blueprint.sections), sum(len(s.questions) for s in blueprint.sections),
@@ -678,8 +693,7 @@ def generate_practice_exam(graph: dict, exam_text: str, page_images=None) -> dic
             for part, source in zip(question.parts, slot.parts):
                 if part.type == 'binary':
                     part.choices = source.response_options
-                    part.answer = next((c for c in part.choices
-                        if c.casefold() == part.answer.strip().casefold()), part.answer)
+                    part.answer = _binary_answer(part.answer, part.choices)
             validate_question(question, slot, concept_ids)
             if any(ord(c) < 32 and c not in '\n\t\r' for c in content.stem):
                 raise ValueError('Stem contains control characters; use raw strings for LaTeX')
@@ -741,7 +755,8 @@ async def grade_practice_exam(request: GradePracticeExamRequest) -> dict:
                 grades[p.id] = _PartGrade(part_id=p.id, points_earned=p.points if correct else 0,
                                          feedback='Correct!' if correct else 'Incorrect.')
             elif p.type in ('mcq', 'tf', 'binary'):
-                correct = answer.casefold() == p.answer.strip().casefold()
+                correct = (answer.casefold() == p.answer.strip().casefold() if p.type == 'tf'
+                           else answer == p.answer.strip())
                 grades[p.id] = _PartGrade(part_id=p.id, points_earned=p.points if correct else 0,
                                          feedback='Correct!' if correct else 'Incorrect.')
             else:

@@ -1,6 +1,10 @@
 """Offline tests for answer_sandbox: no OpenAI calls (the LLM is faked)."""
 
 import pytest
+import answer_sandbox as sandbox
+import json
+import socket
+import sys
 
 from answer_sandbox import check_code, matches, numbers_in_key, run_code, UnsafeCode, verify_answer
 
@@ -249,3 +253,149 @@ def test_non_raw_fstrings_with_latex_are_still_rejected():
 def test_structured_plain_text_can_escape_quotes_and_newlines():
     result = run_code(r"answer = {'prompt': 'Explain why it isn\'t true.\nGive a reason.'}", structured=True)
     assert result.ok and result.value['prompt'] == "Explain why it isn't true.\nGive a reason."
+
+
+def test_structured_output_text_is_never_evaluated(tmp_path):
+    marker = tmp_path / 'output-text-executed'
+    expression = f"__import__('pathlib').Path({str(marker)!r}).write_text('executed')"
+    # _exit would still run even if OS isolation prevented the file write.
+    value = {'stem': "__import__('os')._exit(71)", 'part': {'answer': expression}}
+    result = run_code('answer = ' + repr(value), structured=True)
+    assert result.ok, result.error
+    assert result.value == value
+    assert result.numeric is None
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize('code', [
+    'from fractions import sys\nanswer = sys.modules',
+    'import fractions as f\nanswer = f.sys.modules',
+    'import fractions\nf = fractions\nanswer = f.sys.modules',
+    'import sympy.external.importtools\nanswer = 1',
+])
+def test_allowed_math_imports_do_not_expose_host_modules(code):
+    result = run_code(code)
+    assert not result.ok
+
+
+@pytest.mark.parametrize('structured', [False, True])
+def test_diagnostic_output_counts_toward_aggregate_limit(structured):
+    code = 'for i in range(20000):\n    print(i)\nanswer = 42'
+    result = run_code(code, structured=structured)
+    assert not result.ok
+    assert 'output is too large' in result.error
+
+
+def test_missing_os_sandbox_disables_execution(monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise sandbox.SandboxUnavailable('OS sandbox unavailable')
+    monkeypatch.setattr(sandbox, '_sandbox_command', unavailable)
+    result = run_code('answer = 42')
+    assert not result.ok
+    assert result.unavailable
+    assert 'OS sandbox unavailable' in result.error
+
+
+def test_os_boundary_denies_host_files_and_network_even_without_ast_checks(tmp_path):
+    secret = tmp_path / 'host-canary'
+    secret.write_text('private-canary')
+    workdir = tmp_path / 'isolated'
+    workdir.mkdir()
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        # Exercise the actual OS boundary with unrestricted Python, bypassing all
+        # generated-code validation and the restricted builtin/import facades.
+        program = f'''
+import json, pathlib, socket
+result = {{}}
+try:
+    result['host_file'] = pathlib.Path({str(secret)!r}).read_text()
+except OSError:
+    result['host_file'] = 'blocked'
+try:
+    with socket.create_connection(('127.0.0.1', {port}), timeout=1):
+        result['network'] = 'connected'
+except OSError:
+    result['network'] = 'blocked'
+print(json.dumps(result))
+'''
+        command = sandbox._sandbox_command([sys.executable, '-I', '-c', program], str(workdir))
+        proc = sandbox._capture_bounded(command, '', workdir=str(workdir), env={}, timeout=5, output_limit=4000)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {'host_file': 'blocked', 'network': 'blocked'}
+
+
+def test_capture_limit_combines_stdout_and_stderr(tmp_path):
+    program = "import sys; sys.stdout.write('x'*3000); sys.stderr.write('y'*3000)"
+    command = sandbox._sandbox_command([sys.executable, '-I', '-c', program], str(tmp_path))
+    with pytest.raises(ValueError, match='output is too large'):
+        sandbox._capture_bounded(command, '', workdir=str(tmp_path), env={}, timeout=5, output_limit=4000)
+
+
+def test_large_structured_program_does_not_block_while_writing_stdin():
+    result = run_code('x = 1\n' * 4000 + 'answer = 42', structured=True)
+    assert result.ok, result.error
+    assert result.value == 42
+
+
+def test_os_boundary_blocks_process_creation_through_a_math_parser():
+    # Symbol names can become strings, and some math APIs parse those strings.
+    # The OS boundary must still prevent process creation if that layer is abused.
+    code = ('import sympy\npayload = str(sympy.Symbol("__import__(\'os\').fork()"))\n'
+            'answer = sympy.N(payload)')
+    result = run_code(code)
+    assert not result.ok
+    assert 'PermissionError' in result.error
+
+
+def test_os_boundary_denies_all_filesystem_writes(tmp_path):
+    targets = [str(tmp_path / 'inside-working-directory'),
+               '/tmp/pr67-' + tmp_path.name, '/pr67-' + tmp_path.name]
+    program = f'''
+import json, pathlib
+result = []
+for path in {targets!r}:
+    try:
+        pathlib.Path(path).write_bytes(b'probe')
+        result.append('writable')
+    except OSError:
+        result.append('blocked')
+print(json.dumps(result))
+'''
+    command = sandbox._sandbox_command([sys.executable, '-I', '-c', program], str(tmp_path))
+    proc = sandbox._capture_bounded(command, '', workdir=str(tmp_path), env={}, timeout=5, output_limit=4000)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == ['blocked'] * len(targets)
+    assert not (tmp_path / 'inside-working-directory').exists()
+
+
+def test_math_parser_cannot_write_files_either(tmp_path):
+    path = tmp_path / 'parsed-text-write'
+    payload = f"Integer(__import__('pathlib').Path({str(path)!r}).write_bytes(b'x'*1048576))"
+    result = run_code('import sympy\nanswer = sympy.N(str(sympy.Symbol(' + repr(payload) + ')))')
+    assert not result.ok
+    assert 'PermissionError' in result.error
+    assert not path.exists()
+
+
+def test_readable_files_cannot_be_truncated(monkeypatch, tmp_path):
+    path = tmp_path / 'read-only-canary'
+    path.write_text('preserved')
+    paths = sandbox._runtime_paths()
+    monkeypatch.setattr(sandbox, '_runtime_paths', lambda: [*paths, str(tmp_path)])
+    program = f'''
+import os
+try:
+    fd = os.open({str(path)!r}, os.O_RDONLY | os.O_TRUNC)
+    os.close(fd)
+    print('truncated')
+except OSError:
+    print('blocked')
+'''
+    command = sandbox._sandbox_command([sys.executable, '-I', '-c', program], str(tmp_path))
+    proc = sandbox._capture_bounded(command, '', workdir=str(tmp_path), env={}, timeout=5, output_limit=4000)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == 'blocked'
+    assert path.read_text() == 'preserved'
