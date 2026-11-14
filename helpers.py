@@ -34,8 +34,15 @@ logger.propagate = True
 
 # Initialize OpenAI client
 openai.api_key = os.getenv("OPENAI_API_KEY")
-openai.base_url = os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1/")
+openai.base_url = os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1/").rstrip('/') + '/'
 async_client = AsyncOpenAI(api_key=openai.api_key, base_url=openai.base_url)
+
+GRAPH_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "StudyGraph", "schema": {
+    "type": "object", "required": ["nodes", "relationships"], "properties": {
+        "nodes": {"type": "array", "items": {"type": "object"}},
+        "relationships": {"type": "array", "items": {"type": "object"}},
+    },
+}}}
 
 
 def update_schema(json_output: dict, global_schema: dict):
@@ -303,7 +310,8 @@ def classify_document_subject(text: str) -> str:
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=10,
@@ -392,7 +400,8 @@ def extract_center_name_from_chunk(first_chunk: str) -> Optional[str]:
     sample = (first_chunk[:3000] + "...") if len(first_chunk) > 3000 else first_chunk
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=[
                 {
                     "role": "user",
@@ -487,9 +496,8 @@ async def chat_generate_json(
             base_prompt_content = f.read()
 
     combined_text = "\n\n".join(chunks)
-    min_nodes = max(len(chunks), 10) * 10
     logger.info(
-        f"Batch {batch_num + 1}: Generating JSON for {len(chunks)} chunks of text with subject '{subject}' and minimum expected nodes: {min_nodes}"
+        f"Batch {batch_num + 1}: Generating JSON for {len(chunks)} chunks of text with subject '{subject}'"
     )
 
     # 3. Inject the JSON requirement while keeping your structural rules
@@ -548,8 +556,7 @@ async def chat_generate_json(
             }}
         ],
         "metadata": {{
-            "batch_num": {batch_num},
-            "min_nodes_expected": {min_nodes}
+            "batch_num": {batch_num}
         }}
         }}
 
@@ -557,11 +564,11 @@ async def chat_generate_json(
         1) Output ONLY JSON (one top-level object). No explanation, no backticks, no extra keys.
         2) Every node and relationship MUST include 'graphId': "{graph_id}" in their properties.
         3) Do NOT include 'topicID' (the server assigns it); include 'confidence' numeric 0.0-1.0 when available.
-        4) Do NOT deduplicate or prune: include EVERYTHING you can identify in the text. 
-        5) ABSOLUTE RULE, MOST IMPORTANT:Aim for at least {min_nodes} nodes in this batch. Each node MUST have a valid relationship to at least one other node (no orphans).
+        4) Extract distinct concepts, definitions, formulas and worked examples supported by the text. Preserve complete mathematical givens and notation in text properties.
+        5) Do not invent content or split one fact into filler nodes to meet a quota. Each node must connect to at least one other node.
         6) Ensure connectivity: prefer links to the center Topic where possible. If you can identify the center name, use it; otherwise set isCenter:true for the detected center.
         7) Names must be 1-6 words; if a node has only descriptive text use 'text' in properties and provide a short 'name' when possible.
-        8) If uncertain about fields, prefer to include them rather than omit.
+        8) Omit unsupported fields rather than guessing their values.
 
         Now, based on the template below (which preserves the original prompt details), produce the JSON object required above.
 
@@ -574,9 +581,10 @@ async def chat_generate_json(
 
     # 4. Send the prompt to GPT and parse the JSON response
     response = await async_client.chat.completions.create(
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
+        reasoning_effort="none",
         messages=[{"role": "user", "content": full_prompt}],
-        response_format={"type": "json_object"},
+        response_format=GRAPH_RESPONSE_FORMAT,
     )
     try:
         json_output = response.choices[0].message.content.strip()
@@ -588,8 +596,7 @@ async def chat_generate_json(
     except json.JSONDecodeError as e:
         logger.error(f"Batch {batch_num + 1}: Failed to parse JSON output: {str(e)}")
         logger.debug(f"Batch {batch_num + 1}: Raw GPT output: {json_output}")
-        # Return empty results on failure to parse
-        return {"nodes": [], "relationships": []}
+        raise ValueError(f'Unable to parse study material batch {batch_num + 1}') from e
 
 
 async def chat_generate_json_for_image(
@@ -600,7 +607,7 @@ async def chat_generate_json_for_image(
     center_name: Optional[str] = None,
 ) -> Dict[str, List[Dict]]:
     """
-    Generate structured JSON output from an embedded PDF image using GPT-4o vision.
+    Generate structured JSON output from an embedded PDF image using the configured vision model.
 
     Sends the image as a base64 data-URI alongside nearby page text.
     Returns the same {"nodes": [...], "relationships": [...]} format as
@@ -680,9 +687,10 @@ async def chat_generate_json_for_image(
     ext = image.get("ext", "png")
     media_type = f"image/{ext}"
 
-    # 5. Send multimodal request to GPT-4o (vision-capable model)
+    # 5. Send the multimodal request.
     response = await async_client.chat.completions.create(
-        model="gpt-4o",
+        model="gpt-6-luna",
+        reasoning_effort="none",
         messages=[
             {
                 "role": "user",
@@ -695,7 +703,7 @@ async def chat_generate_json_for_image(
                 ],
             }
         ],
-        response_format={"type": "json_object"},
+        response_format=GRAPH_RESPONSE_FORMAT,
         max_tokens=2000,
     )
 
@@ -805,7 +813,8 @@ def chat_generate_cypher(
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -829,7 +838,7 @@ def chat_generate_cypher_for_image(
     subject: Optional[str] = 'default',
 ) -> Optional[str]:
     """
-    Generate a Cypher query from an embedded PDF image using GPT-4o vision.
+    Generate a Cypher query from an embedded PDF image using the configured vision model.
 
     Sends the image as a base64 data-URI alongside nearby page text and the
     current graph schema. Returns a raw Cypher string (may have code fence
@@ -883,7 +892,8 @@ def chat_generate_cypher_for_image(
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o",
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=messages,
             max_tokens=2000,
         )
@@ -1080,7 +1090,8 @@ def chat_generate_conversation_response(user_prompt: str, graph_id: str) -> str:
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -1377,7 +1388,8 @@ async def verify_user_answer(
 
     try:
         completion = await async_client.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
         )
@@ -2017,8 +2029,10 @@ def generate_langchain_questions(
         with driver.session() as session:
             llm = ChatOpenAI(
                 temperature=0.7,
-                model="gpt-4o-mini",
+                model="gpt-6-luna",
+                reasoning_effort="none",
                 api_key=os.getenv("OPENAI_API_KEY"),
+                base_url=os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1/"),
             )
             used_topics = set()
             questions = []

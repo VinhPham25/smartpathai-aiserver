@@ -1,9 +1,10 @@
 services:
   - type: web
     name: smartpathai
-    runtime: python
-    buildCommand: pip install -r requirements-render.txt
-    startCommand: uvicorn api:app --host 0.0.0.0 --port $PORT
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
     envVars:
       - key: OPENAI_API_KEY
         sync: false
@@ -13,3 +14,5 @@ services:
         sync: false
       - key: NEO4J_PASSWORD
         sync: false 
+      - key: PRACTICE_EXAM_SERVICE_TOKEN
+        sync: false

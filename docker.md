@@ -49,6 +49,7 @@ cp smartpathai-aiserver/dockerFiles/.env.example ./.env
 ```
 
 2. Set `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`, `OPENAI_API_KEY` in root `.env`.
+   For practice exams, also set `PRACTICE_EXAM_SERVICE_TOKEN` to the same private value used by Express.
 
 3. Build mode:
 
@@ -56,13 +57,17 @@ cp smartpathai-aiserver/dockerFiles/.env.example ./.env
 docker compose -f docker-compose.yml up --build
 ```
 
-The AI `Dockerfile` uses port **8080**. This compose file maps `8000:8000`. Prefer **dev overlay** (below), which runs uvicorn on 8000, or change the mapping to `8000:8080`.
+The AI `Dockerfile` uses port **8080**. The compose file maps host port **8000** to container port **8080** (`8000:8080`).
 
-4. Live dev (bind-mount + `--reload` on port 8000):
+4. Live dev (bind-mount + `--reload` on container port 8080, published on host port 8000):
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 ```
+
+Both modes use `/health` to verify native sandbox readiness. Linux requires a Landlock-enabled
+kernel and libseccomp2 (included in the image); default Docker security settings are supported.
+No privileged mode, Docker socket or additional namespace permissions are required.
 
 5. Stop:
 

@@ -13,6 +13,9 @@ venv/
 # IDE
 .vscode
 
+# macOS folder metadata
+.DS_Store
+
 # PDF files used for testing and log files generated during testing
 benchmarks/samples/
 *.log
@@ -20,3 +23,6 @@ uploads/
 
 # "just" tooling
 justfile
+
+# Local eval output (scripts/eval_practice_exam.py)
+.tmp/

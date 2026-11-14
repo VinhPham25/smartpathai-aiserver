@@ -52,7 +52,7 @@ class TestChatGenerateCypherForImage:
         assert 'text' in content_types
 
     @patch('helpers.openai.chat.completions.create')
-    def test_model_is_gpt4o(self, mock_create, sample_image_dict, fake_global_schema):
+    def test_model_is_luna(self, mock_create, sample_image_dict, fake_global_schema):
         mock_create.return_value = _mock_response(FAKE_CYPHER)
         chat_generate_cypher_for_image(
             image=sample_image_dict,
@@ -60,7 +60,7 @@ class TestChatGenerateCypherForImage:
             global_schema=fake_global_schema,
             graph_id="g1",
         )
-        assert mock_create.call_args[1]['model'] == "gpt-4o"
+        assert mock_create.call_args[1]['model'] == "gpt-6-luna"
 
     @patch('helpers.openai.chat.completions.create')
     def test_schema_updated_after_call(self, mock_create, sample_image_dict, fake_global_schema):

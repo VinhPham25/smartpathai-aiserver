@@ -1,0 +1,16 @@
+MATH 1551 Calculus I - Final Exam (Practice)
+Time: 110 minutes. Show all work for full credit.
+
+1. (8 points) A 13-foot ladder leans against a vertical wall. The bottom slides away from the wall at 2 ft/s.
+   (a) (4 points) How fast is the top of the ladder sliding down when the bottom is 5 feet from the wall?
+   (b) (4 points) At that same instant, how fast is the angle between the ladder and the ground changing?
+
+2. (8 points) A farmer has 600 m of fencing to enclose a rectangular field that borders a straight river. No fence is needed along the river.
+   (a) (5 points) Find the dimensions that maximize the enclosed area.
+   (b) (3 points) Use the second derivative test to justify that your answer is a maximum.
+
+3. (5 points) Let F(x) = integral from 0 to x^2 of sin(t^2) dt. Find F'(x).
+
+4. (5 points) Evaluate the integral of x e^(2x) dx.
+
+5. (4 points) Evaluate the limit as x approaches 0 of sin(5x)/(3x).

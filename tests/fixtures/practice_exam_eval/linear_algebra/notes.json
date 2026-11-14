@@ -1,0 +1,16 @@
+{
+  "center": "Linear Algebra",
+  "concepts": [
+    {"name": "Matrices", "parent": "Linear Algebra", "description": "A matrix is a rectangular array of numbers with m rows and n columns (m x n). Matrices add entrywise when they have the same size."},
+    {"name": "Matrix Multiplication", "parent": "Matrices", "description": "If A is m x n and B is n x p, then AB is m x p; entry (i,j) is the dot product of row i of A with column j of B. AB is undefined if the inner dimensions differ. Matrix multiplication is not commutative in general."},
+    {"name": "Determinant", "parent": "Matrices", "description": "For a 2x2 matrix [[a,b],[c,d]], det = ad - bc. For 3x3 matrices use cofactor expansion. det(AB) = det(A)det(B). A square matrix is invertible exactly when its determinant is nonzero."},
+    {"name": "Inverse Matrix", "parent": "Matrices", "description": "A square matrix A is invertible if there is A^-1 with A A^-1 = I. For 2x2 [[a,b],[c,d]], A^-1 = (1/(ad-bc)) [[d,-b],[-c,a]]. Not every square matrix has an inverse; singular matrices have det 0. Invertible Matrix Theorem: for n x n A, invertible <=> det(A) != 0 <=> rank n <=> Ax = 0 has only the trivial solution <=> columns are linearly independent."},
+    {"name": "Systems of Linear Equations", "parent": "Linear Algebra", "description": "A linear system can be written Ax = b. It has no solution, exactly one solution, or infinitely many solutions."},
+    {"name": "Gaussian Elimination", "parent": "Systems of Linear Equations", "description": "Row reduce the augmented matrix [A|b] using row swaps, scaling rows by nonzero constants, and adding multiples of one row to another, until it is in row echelon form, then back-substitute."},
+    {"name": "Vectors and Dot Product", "parent": "Linear Algebra", "description": "The dot product u . v = u1 v1 + u2 v2 + ... + un vn. Vectors are orthogonal when their dot product is 0. The length of v is sqrt(v . v)."},
+    {"name": "Linear Independence", "parent": "Linear Algebra", "description": "Vectors v1..vk are linearly independent if c1 v1 + ... + ck vk = 0 forces all ci = 0. If one vector is a multiple of another, the set is dependent. n vectors in R^n are independent iff the matrix with them as columns has nonzero determinant."},
+    {"name": "Rank", "parent": "Linear Independence", "description": "The rank of a matrix is the number of pivots in its row echelon form, equal to the number of linearly independent columns."},
+    {"name": "Eigenvalues and Eigenvectors", "parent": "Linear Algebra", "description": "A nonzero vector v is an eigenvector of A with eigenvalue lambda if Av = lambda v. Eigenvalues are roots of the characteristic polynomial det(A - lambda I) = 0. For each eigenvalue, eigenvectors are the nonzero solutions of (A - lambda I)v = 0."},
+    {"name": "Zero Products of Matrices", "parent": "Matrix Multiplication", "description": "Unlike real numbers, AB = 0 does not imply A = 0 or B = 0. Example: A = [[1,0],[0,0]] and B = [[0,0],[0,1]] are both nonzero but AB = 0."}
+  ]
+}

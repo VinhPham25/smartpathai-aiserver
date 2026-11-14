@@ -1,14 +1,15 @@
 import asyncio
 import logging
+import hmac
 import os
 import secrets
 import shutil
 import threading
 import uuid
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 import certifi
-from fastapi import Body, FastAPI, Header, HTTPException, Query, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from helpers import (
@@ -31,6 +32,10 @@ from helpers import (
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from Neo4jHandler import Neo4jHandler
 from pdfparser import PDFParser
+from practice_exam import (generate_practice_exam, grade_practice_exam as grade_exam_service,
+                           GradePracticeExamRequest)
+from upload_parsing import parse_uploaded_pdf
+from answer_sandbox import SandboxUnavailable, require_sandbox_ready
 from pydantic import BaseModel
 from typing_extensions import deprecated
 
@@ -45,6 +50,16 @@ os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 # Initialize FastAPI app
 app = FastAPI()
+
+
+@app.get('/health')
+def health():
+    try:
+        require_sandbox_ready()
+    except SandboxUnavailable as exc:
+        logger.error('Practice exam sandbox is unavailable: %s', exc)
+        raise HTTPException(status_code=503, detail='Practice exam execution service is unavailable')
+    return {'status': 'ok'}
 
 # Configure CORS
 cors_allow_origins = [
@@ -404,7 +419,9 @@ async def process_pdf(
                         WHERE c.graphId = $gid AND c.isCenter = true
                         WITH c LIMIT 1
                         MATCH (n)
-                        WHERE n.graphId = $gid AND n <> c AND NOT (c)-[*..15]-(n)
+                        WHERE n.graphId = $gid AND n <> c
+                        OPTIONAL MATCH p = shortestPath((c)-[*..15]-(n))
+                        WITH n, p WHERE p IS NULL
                         RETURN count(n) AS orphanCount
                     }
                     RETURN centerCount, orphanCount
@@ -1245,6 +1262,62 @@ async def verify_answer(request: VerifyAnswerRequest) -> JSONResponse:
     except Exception as e:
         logger.error(f"Error verifying answer: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def require_exam_service(x_practice_exam_token: Optional[str] = Header(None)):
+    """Only the authenticated Express service should access private exam keys."""
+    expected = os.getenv("PRACTICE_EXAM_SERVICE_TOKEN")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Practice exam service token is not configured")
+    if not x_practice_exam_token or not hmac.compare_digest(x_practice_exam_token, expected):
+        raise HTTPException(status_code=401, detail="Invalid practice exam service token")
+
+
+@app.post("/practice-exam/generate", dependencies=[Depends(require_exam_service)])
+async def generate_practice_exam_endpoint(
+    graph_id: str = Form(..., min_length=1),
+    practice_exam: UploadFile = File(...),
+) -> JSONResponse:
+    """Generate an ordered parallel exam from an existing graph and a sample PDF.
+
+    Express authenticates the caller, resolves the owned chat graph, and persists
+    the private result. No notes uploads or knowledge-graph writes occur here.
+    """
+    if not (practice_exam.filename or "").lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Sample exam must be a PDF")
+    if practice_exam.size is not None and practice_exam.size > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Sample PDF must be at most 10 MB")
+    try:
+        content = await parse_uploaded_pdf(practice_exam, include_page_images=True)
+        loop = asyncio.get_running_loop()
+        graph = await loop.run_in_executor(None, showGraph, graph_id)
+        if not graph.get("nodes"):
+            raise HTTPException(status_code=404, detail="Study graph not found")
+        result = await loop.run_in_executor(None, generate_practice_exam,
+            graph, "\n\n".join(content["text"]), content.get('page_images'))
+        return JSONResponse({"status": "success", **result})
+    except HTTPException:
+        raise
+    except SandboxUnavailable as exc:
+        logger.error('Practice exam sandbox is unavailable: %s', exc)
+        raise HTTPException(status_code=503, detail='Practice exam execution service is unavailable')
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception:
+        logger.exception("Error generating practice exam")
+        raise HTTPException(status_code=502, detail="Practice exam generation service failed")
+
+
+@app.post("/practice-exam/grade", dependencies=[Depends(require_exam_service)])
+async def grade_practice_exam_endpoint(request: GradePracticeExamRequest) -> JSONResponse:
+    """Internal service: Express supplies the persisted exam key and user answers."""
+    try:
+        return JSONResponse(await grade_exam_service(request))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception:
+        logger.exception("Error grading practice exam")
+        raise HTTPException(status_code=502, detail="Practice exam grading service failed")
 
 
 class QuizClarifyRequest(BaseModel):

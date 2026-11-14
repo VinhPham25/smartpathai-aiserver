@@ -1,0 +1,15 @@
+ISYE 2027 Probability and Statistics - Midterm (Practice)
+Time: 75 minutes. Show all work.
+
+1. (9 points) A disease affects 2% of a population. A test detects the disease 95% of the time when it is present and gives a false positive 8% of the time when it is absent.
+   (a) (3 points) What is the probability that a randomly chosen person tests positive?
+   (b) (4 points) Given a positive test, what is the probability the person has the disease?
+   (c) (2 points) Explain in one or two sentences why the answer to (b) is so low.
+
+2. (5 points) A basketball player makes 70% of free throws, independently. In 10 attempts, what is the probability she makes exactly 8?
+
+3. (5 points) A game costs $5 to play. You roll one fair die: a 6 pays $20, a 5 pays $8, anything else pays nothing. What is your expected profit per game?
+
+4. (4 points) Exam scores are normally distributed with mean 72 and standard deviation 8. What percent of students score between 64 and 88? Use the empirical rule.
+
+5. (3 points) Find the population standard deviation of 2, 4, 4, 4, 5, 5, 7, 9.
