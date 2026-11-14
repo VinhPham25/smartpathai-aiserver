@@ -1634,181 +1634,7 @@ def calculate_decayed_confidence(
 
     return max(0.0, min(1.0, confidence_score - decay_amount))
 
-def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
-    """
-    Fetches a user's confidence scores for all nodes (topics and concepts) in a given graph.
-
-    Args:
-        user_id (str): The unique identifier for the user.
-        graph_id (str): The unique identifier for the graph to fetch progress for.
-
-    Returns:
-        Dict[str, float]: A dictionary mapping concept_id (topicID or elementId) to confidence score:
-        {
-            "concept_id_1": confidence_score_1,
-            "concept_id_2": confidence_score_2,
-            ...
-        }
-    """
-
-    if not user_id:
-        return {}
-
-    driver = get_driver()
-    try:
-        with driver.session() as session:
-            result = session.run(
-                """
-                MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
-                WHERE n.graphId = $graph_id
-                RETURN COALESCE(n.topicID, elementId(n)) as conceptId,
-                    r.confidenceScore as score,
-                    COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
-            """,
-                {"user_id": user_id, "graph_id": graph_id},
-            )
-
-            current_time_ms = int(time.time() * 1000)
-            progress_dict = {
-                record["conceptId"]: (
-                    calculate_decayed_confidence(record["score"], record["lastPracticedAt"], current_time_ms,
-                    )
-                if record["score"] is not None
-                else None
-                )
-                for record in result
-            }
-            logger.info(
-                f"Fetched progress for user {user_id} on graph {graph_id}: {len(progress_dict)} topics found."
-            )
-            return progress_dict
-    except Exception as e:
-        logger.error(f"Error fetching user progress: {str(e)}")
-        return {}
-    finally:
-        driver.close()
-
-
-async def update_confidence_score(
-    user_id: str, concept_id: str, is_correct: bool, is_retry: bool
-):
-    """
-    Updates the confidence score for a user on a specific concept.
-    Handles both topicID (for Topic nodes) and elementId (for other nodes).
-
-    Args:
-        user_id (str): The unique identifier for the user.
-        concept_id (str): The unique identifier for the concept.
-        is_correct (bool): Whether the user's answer was correct.
-        is_retry (bool): Whether this is a retry attempt.
-    """
-
-    if not user_id or not concept_id:
-        logger.warning(
-            "Skipping confidence score update: missing user_id or concept_id."
-        )
-        return
-
-    driver = get_driver()
-    try:
-        with driver.session() as session:
-            # Check if concept_id looks like an elementId (contains colons like "4:uuid:123")
-            is_element_id = ":" in concept_id
-
-            if is_element_id:
-                # Use elementId to find the node
-                # First, find or create the node's progress tracking
-                result = session.run(
-                    """
-                    MERGE (u:User {id: $user_id})
-                    WITH u
-                    MATCH (n)
-                    WHERE elementId(n) = $concept_id
-                    MERGE (u)-[r:HAS_PROGRESS]->(n)
-                    ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
-                    RETURN r.confidenceScore as score,
-                        COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
-                """,
-                    {"user_id": user_id, "concept_id": concept_id},
-                )
-            else:
-                # Use topicID to find/create Topic node
-                result = session.run(
-                    """
-                    MERGE (u:User {id: $user_id})
-                    MERGE (t:Topic {topicID: $concept_id})
-                    MERGE (u)-[r:HAS_PROGRESS]->(t)
-                    ON CREATE SET r.confidenceScore = 0.5, r.createdAt = timestamp()
-                    RETURN r.confidenceScore as score,
-                        COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
-                """,
-                    {"user_id": user_id, "concept_id": concept_id},
-                )
-
-            record = result.single()
-            if not record:
-                logger.error(f"Could not find/create node for concept_id: {concept_id}")
-                return
-
-            current_score = calculate_decayed_confidence(
-                record["score"],
-                record["lastPracticedAt"],
-                int(time.time() * 1000),
-            )
-
-            # Update score
-            if is_correct:
-                current_score += 0.1 if not is_retry else 0.05
-            else:
-                current_score -= 0.1
-
-            # Clamp score between 0 and 1
-            new_score = max(0, min(1, current_score))
-
-            # Save the new score
-            if is_element_id:
-                session.run(
-                    """
-                    MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
-                    WHERE elementId(n) = $concept_id
-                    SET r.confidenceScore = $new_score, r.updatedAt = timestamp()
-                """,
-                    {
-                        "user_id": user_id,
-                        "concept_id": concept_id,
-                        "new_score": new_score,
-                    },
-                )
-            else:
-                session.run(
-                    """
-                    MATCH (:User {id: $user_id})-[r:HAS_PROGRESS]->(:Topic {topicID: $concept_id})
-                    SET r.confidenceScore = $new_score, r.updatedAt = timestamp()
-                """,
-                    {
-                        "user_id": user_id,
-                        "concept_id": concept_id,
-                        "new_score": new_score,
-                    },
-                )
-
-            logger.info(
-                f"Updated confidence for user {user_id} on concept {concept_id} to {new_score}"
-            )
-
-    except Exception as e:
-        logger.error(f"Error updating confidence score: {str(e)}")
-        raise
-    finally:
-        driver.close()
-
-
-def get_single_node_context(
-    session: neo4j.Session,
-    graph_id: str,
-    used_nodes: set,
-    confidence_dict: Dict[str, float] = None,
-) -> dict:
+def get_single_node_context(session, graph_id: str, used_nodes: set, confidence_dict: Dict[str, float] = None) -> dict:
     """
     Fetch a single node (of any type) with all its context and confidence score.
     Can fetch Topics, Definitions, Examples, Subtopics, and other node types.
@@ -1863,6 +1689,10 @@ def get_single_node_context(
         OPTIONAL MATCH (t:Topic)-[:HAS_SUBTOPIC|HAS_DEFINITION|HAS_EXAMPLE]->(n)
         WHERE t.graphId = $graph_id
         WITH n, node_labels, node_identifier, definitions, examples, subtopics, collect(DISTINCT t.name) as parent_topics
+        // Get prerequisite concepts
+        OPTIONAL MATCH (n)-[:HAS_PREREQUISITE]->(p)
+        WHERE p.graphId = $graph_id
+        WITH n, node_labels, node_identifier, definitions, examples, subtopics, parent_topics, collect(DISTINCT COALESCE(p.topicID, elementId(p))) as prerequisites
         RETURN {
             node_id: elementId(n),
             node_labels: node_labels,
@@ -1873,6 +1703,7 @@ def get_single_node_context(
             examples: examples,
             subtopics: subtopics,
             parent_topics: parent_topics,
+            prerequisites: prerequisites,
             exposure_count: COALESCE(n.exposure_count, 0),
             node_identifier: node_identifier
         } as nodeInfo
@@ -1883,6 +1714,9 @@ def get_single_node_context(
 
     if not nodes:
         return None
+
+    PREREQUISITE_TRIGGER_THRESHOLD = 0.30
+    PREREQUISITE_REVIEW_THRESHOLD = 0.50
 
     # # Prioritize concepts based on their confidence scores
     if confidence_dict:
@@ -1905,11 +1739,38 @@ def get_single_node_context(
             else:
                 other_nodes.append((record, confidence))
 
-        #priority 1: select weakest concepts first
+        # Priority 1: Select the weakest concept first
         if low_confidence_nodes:
-            selected_record = min(
-                low_confidence_nodes, key = lambda item: item[1]
-            )[0]
+            selected_record, lowest_confidence = min(
+                low_confidence_nodes,
+                key=lambda item: item[1]
+            )
+
+            # Check prerequisites only when confidence is below 30%
+            if lowest_confidence < PREREQUISITE_TRIGGER_THRESHOLD:
+                prerequisites = selected_record["nodeInfo"].get(
+                    "prerequisites", []
+                )
+                prerequisite_candidates = []
+
+                for record in nodes:
+                    info = record["nodeInfo"]
+                    concept_id = info.get("topicID") or info.get("node_id")
+                    confidence = confidence_dict.get(concept_id)
+
+                    if (
+                        concept_id in prerequisites
+                        and confidence is not None
+                        and confidence <= PREREQUISITE_REVIEW_THRESHOLD
+                    ):
+                        prerequisite_candidates.append((record, confidence))
+
+                # Prioritize the weakest prerequisite if one needs review
+                if prerequisite_candidates:
+                    selected_record = min(
+                        prerequisite_candidates,
+                        key=lambda item: item[1]
+                    )[0]
         #priority 2: select unassessed topics after finished all weak ones
         elif unassessed_nodes:
             # Prioritize unassessed concepts with the most supporting context
@@ -2269,73 +2130,7 @@ def generate_langchain_questions(
                     difficulty = random.choice(["basic", "medium", "complex"])
                     logger.debug(f"Using specified question type: {selected_type}")
                 else:
-                    # For mixed mode, ensure balanced distribution of question types
-                    # Strategy: For first 3 questions, guarantee one of each type
-                    # After that, ensure balanced distribution
-                    questions_generated = len(questions)
-
-                    # Find which types haven't been used yet
-                    unused_types = [
-                        qt for qt in all_question_types if question_types_used[qt] == 0
-                    ]
-
-                    if questions_generated < 3:
-                        # First 3 questions: MUST use a type that hasn't been used yet
-                        if unused_types:
-                            # Force selection from unused types only
-                            selected_type = random.choice(unused_types)
-                            logger.info(
-                                f"Mixed mode (first 3, Q{questions_generated + 1}): forcing unused type {selected_type} (unused: {unused_types}, used: {[qt for qt in all_question_types if question_types_used[qt] > 0]})"
-                            )
-                        else:
-                            # All types used in first 3 (shouldn't happen, but handle it)
-                            min_count = min(question_types_used.values())
-                            underrepresented_types = [
-                                qt
-                                for qt in all_question_types
-                                if question_types_used[qt] == min_count
-                            ]
-                            selected_type = (
-                                random.choice(underrepresented_types)
-                                if underrepresented_types
-                                else random.choice(all_question_types)
-                            )
-                            logger.warning(
-                                f"Mixed mode (first 3, Q{questions_generated + 1}): all types used, selecting from underrepresented: {selected_type}"
-                            )
-                    else:
-                        # After first 3, ensure balanced distribution
-                        min_count = min(question_types_used.values())
-                        max_count = max(question_types_used.values())
-
-                        # Find types that are underrepresented (have the minimum count)
-                        underrepresented_types = [
-                            qt
-                            for qt in all_question_types
-                            if question_types_used[qt] == min_count
-                        ]
-
-                        # Always prefer underrepresented types to maintain balance
-                        if len(underrepresented_types) > 0:
-                            # If there's any imbalance, ALWAYS pick from underrepresented
-                            if max_count > min_count:
-                                # 100% chance to pick from underrepresented types when imbalanced
-                                selected_type = random.choice(underrepresented_types)
-                                logger.info(
-                                    f"Mixed mode (Q{questions_generated + 1}): selected underrepresented {selected_type} (min={min_count}, max={max_count}, underrepresented: {underrepresented_types})"
-                                )
-                            else:
-                                # Balanced, pick randomly from all
-                                selected_type = random.choice(underrepresented_types)
-                                logger.info(
-                                    f"Mixed mode (Q{questions_generated + 1}): balanced selection {selected_type}"
-                                )
-                        else:
-                            # Fallback (shouldn't happen)
-                            selected_type = random.choice(all_question_types)
-                            logger.warning(
-                                f"Mixed mode (Q{questions_generated + 1}): fallback random selection {selected_type}"
-                            )
+                    selected_type = random.choice(all_question_types)
 
                     # Randomize difficulty
                     difficulty = random.choice(["basic", "medium", "complex"])
