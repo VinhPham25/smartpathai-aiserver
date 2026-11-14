@@ -1677,9 +1677,13 @@ def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
         driver.close()
 
 def calculate_bayesian_confidence(
-    current_score: float, is_correct: bool
+    current_score: float, is_correct: bool, is_retry: bool = False
 ) -> float:
-    """Calculate updated mastery probability using Bayesian Knowledge Tracing."""
+    """Update a decayed prior; legacy certainty is capped and correct retries get half credit."""
+
+    # The former additive updater stored exact 1.0 values. A certain Bayesian
+    # prior cannot be revised by any observation, so calibrate it on update.
+    current_score = max(0.0, min(0.99, current_score))
 
     learning_probability = 0.1
     guessing_probability = 0.2
@@ -1702,6 +1706,8 @@ def calculate_bayesian_confidence(
         (1 - posterior) * learning_probability
     )
 
+    if is_correct and is_retry:
+        return current_score + (new_score - current_score) * 0.5
     return new_score
 
 async def update_confidence_score(
@@ -1765,11 +1771,13 @@ async def update_confidence_score(
                 logger.error(f"Could not find/create node for concept_id: {concept_id}")
                 return
 
-            # Use the previously stored confidence as the prior probability
-            current_score = record["score"]
+            # Use the same current belief that get_user_progress displays.
+            current_score = calculate_decayed_confidence(
+                record["score"], record["lastPracticedAt"], int(time.time() * 1000)
+            )
 
             # Update confidence using Bayesian Knowledge Tracing
-            new_score = calculate_bayesian_confidence(current_score, is_correct)
+            new_score = calculate_bayesian_confidence(current_score, is_correct, is_retry)
 
             # Save the new score
             if is_element_id:

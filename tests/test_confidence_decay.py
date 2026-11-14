@@ -113,7 +113,7 @@ def test_get_user_progress_applies_confidence_decay():
 
 
 @pytest.mark.anyio
-async def test_update_confidence_uses_stored_score():
+async def test_update_confidence_uses_decayed_score():
     current_time_ms = 1_000_000_000_000
     milliseconds_per_day = 24 * 60 * 60 * 1000
     last_practiced_at = current_time_ms - (30 * milliseconds_per_day)
@@ -138,5 +138,5 @@ async def test_update_confidence_uses_stored_score():
     save_query_call = mock_session.run.call_args
     saved_parameters = save_query_call.args[1]
 
-    assert saved_parameters["new_score"] == pytest.approx(0.9783132530)
+    assert saved_parameters["new_score"] == pytest.approx(0.9660377358)
     assert "r.updatedAt = timestamp()" in save_query_call.args[0]
