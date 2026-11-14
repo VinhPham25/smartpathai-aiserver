@@ -1634,6 +1634,203 @@ def calculate_decayed_confidence(
 
     return max(0.0, min(1.0, confidence_score - decay_amount))
 
+# Retained for standalone Neo4j callers. The HTTP API uses MongoDB-supplied
+# progress and does not call these legacy persistence helpers.
+def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
+    """
+    Fetches a user's confidence scores for all nodes (topics and concepts) in a given graph.
+
+    Args:
+        user_id (str): The unique identifier for the user.
+        graph_id (str): The unique identifier for the graph to fetch progress for.
+
+    Returns:
+        Dict[str, float]: A dictionary mapping concept_id (topicID or elementId) to confidence score:
+        {
+            "concept_id_1": confidence_score_1,
+            "concept_id_2": confidence_score_2,
+            ...
+        }
+    """
+
+    if not user_id:
+        return {}
+
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            result = session.run(
+                """
+                MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
+                WHERE n.graphId = $graph_id
+                RETURN COALESCE(n.topicID, elementId(n)) as conceptId,
+                    r.confidenceScore as score,
+                    COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
+            """,
+                {"user_id": user_id, "graph_id": graph_id},
+            )
+
+            current_time_ms = int(time.time() * 1000)
+            progress_dict = {
+                record["conceptId"]: (
+                    calculate_decayed_confidence(record["score"], record["lastPracticedAt"], current_time_ms,
+                    )
+                if record["score"] is not None
+                else None
+                )
+                for record in result
+            }
+            logger.info(
+                f"Fetched progress for user {user_id} on graph {graph_id}: {len(progress_dict)} topics found."
+            )
+            return progress_dict
+    except Exception as e:
+        logger.error(f"Error fetching user progress: {str(e)}")
+        return {}
+    finally:
+        driver.close()
+
+def calculate_bayesian_confidence(
+    current_score: float, is_correct: bool, is_retry: bool = False
+) -> float:
+    """Update a decayed prior; legacy certainty is capped and correct retries get half credit."""
+
+    # The former additive updater stored exact 1.0 values. A certain Bayesian
+    # prior cannot be revised by any observation, so calibrate it on update.
+    current_score = max(0.0, min(0.99, current_score))
+
+    learning_probability = 0.1
+    guessing_probability = 0.2
+    slipping_probability = 0.1
+
+    if is_correct:
+        numerator = current_score * (1 - slipping_probability)
+        denominator = numerator + (
+            (1 - current_score) * guessing_probability
+        )
+    else:
+        numerator = current_score * slipping_probability
+        denominator = numerator + (
+            (1 - current_score) * (1 - guessing_probability)
+        )
+
+    posterior = numerator / denominator
+
+    new_score = posterior + (
+        (1 - posterior) * learning_probability
+    )
+
+    if is_correct and is_retry:
+        return current_score + (new_score - current_score) * 0.5
+    return new_score
+
+async def update_confidence_score(
+    user_id: str, concept_id: str, is_correct: bool, is_retry: bool
+):
+    """
+    Updates the confidence score for a user on a specific concept.
+    Handles both topicID (for Topic nodes) and elementId (for other nodes).
+
+    Args:
+        user_id (str): The unique identifier for the user.
+        concept_id (str): The unique identifier for the concept.
+        is_correct (bool): Whether the user's answer was correct.
+        is_retry (bool): Whether this is a retry attempt.
+    """
+
+    if not user_id or not concept_id:
+        logger.warning(
+            "Skipping confidence score update: missing user_id or concept_id."
+        )
+        return
+
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            # Check if concept_id looks like an elementId (contains colons like "4:uuid:123")
+            is_element_id = ":" in concept_id
+
+            if is_element_id:
+                # Use elementId to find the node
+                # First, find or create the node's progress tracking
+                result = session.run(
+                    """
+                    MERGE (u:User {id: $user_id})
+                    WITH u
+                    MATCH (n)
+                    WHERE elementId(n) = $concept_id
+                    MERGE (u)-[r:HAS_PROGRESS]->(n)
+                    ON CREATE SET r.confidenceScore = 0.2, r.createdAt = timestamp()
+                    RETURN r.confidenceScore as score,
+                        COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
+                """,
+                    {"user_id": user_id, "concept_id": concept_id},
+                )
+            else:
+                # Use topicID to find/create Topic node
+                result = session.run(
+                    """
+                    MERGE (u:User {id: $user_id})
+                    MERGE (t:Topic {topicID: $concept_id})
+                    MERGE (u)-[r:HAS_PROGRESS]->(t)
+                    ON CREATE SET r.confidenceScore = 0.2, r.createdAt = timestamp()
+                    RETURN r.confidenceScore as score,
+                        COALESCE(r.updatedAt, r.createdAt) as lastPracticedAt
+                """,
+                    {"user_id": user_id, "concept_id": concept_id},
+                )
+
+            record = result.single()
+            if not record:
+                logger.error(f"Could not find/create node for concept_id: {concept_id}")
+                return
+
+            # Use the same current belief that get_user_progress displays.
+            current_score = calculate_decayed_confidence(
+                record["score"], record["lastPracticedAt"], int(time.time() * 1000)
+            )
+
+            # Update confidence using Bayesian Knowledge Tracing
+            new_score = calculate_bayesian_confidence(current_score, is_correct, is_retry)
+
+            # Save the new score
+            if is_element_id:
+                session.run(
+                    """
+                    MATCH (u:User {id: $user_id})-[r:HAS_PROGRESS]->(n)
+                    WHERE elementId(n) = $concept_id
+                    SET r.confidenceScore = $new_score, r.updatedAt = timestamp()
+                """,
+                    {
+                        "user_id": user_id,
+                        "concept_id": concept_id,
+                        "new_score": new_score,
+                    },
+                )
+            else:
+                session.run(
+                    """
+                    MATCH (:User {id: $user_id})-[r:HAS_PROGRESS]->(:Topic {topicID: $concept_id})
+                    SET r.confidenceScore = $new_score, r.updatedAt = timestamp()
+                """,
+                    {
+                        "user_id": user_id,
+                        "concept_id": concept_id,
+                        "new_score": new_score,
+                    },
+                )
+
+            logger.info(
+                f"Updated confidence for user {user_id} on concept {concept_id} to {new_score}"
+            )
+
+    except Exception as e:
+        logger.error(f"Error updating confidence score: {str(e)}")
+        raise
+    finally:
+        driver.close()
+
+
 def get_single_node_context(session, graph_id: str, used_nodes: set, confidence_dict: Dict[str, float] = None) -> dict:
     """
     Fetch a single node (of any type) with all its context and confidence score.
