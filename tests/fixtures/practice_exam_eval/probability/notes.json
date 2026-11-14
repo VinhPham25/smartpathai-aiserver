@@ -1,0 +1,13 @@
+{
+  "center": "Probability and Statistics",
+  "concepts": [
+    {"name": "Descriptive Statistics", "parent": "Probability and Statistics", "description": "Mean = sum of values / count. Median = middle value of sorted data (average of the two middle values for an even count). Mode = most frequent value. Range = max - min."},
+    {"name": "Standard Deviation", "parent": "Descriptive Statistics", "description": "Population variance = average of squared deviations from the mean; population standard deviation is its square root. Sample variance divides by n - 1 instead of n."},
+    {"name": "Basic Probability", "parent": "Probability and Statistics", "description": "For equally likely outcomes, P(A) = favorable outcomes / total outcomes. Complement: P(not A) = 1 - P(A). Addition rule: P(A or B) = P(A) + P(B) - P(A and B)."},
+    {"name": "Independence", "parent": "Basic Probability", "description": "Events A and B are independent if P(A and B) = P(A)P(B). Successive fair coin flips and dice rolls are independent; past outcomes do not change future probabilities."},
+    {"name": "Conditional Probability and Bayes' Theorem", "parent": "Basic Probability", "description": "P(A|B) = P(A and B)/P(B). Law of total probability: P(B) = P(B|A)P(A) + P(B|not A)P(not A). Bayes: P(A|B) = P(B|A)P(A)/P(B). Used for medical tests: sensitivity = P(positive | disease), false positive rate = P(positive | no disease)."},
+    {"name": "Binomial Distribution", "parent": "Probability and Statistics", "description": "For n independent trials each with success probability p, P(X = k) = C(n,k) p^k (1-p)^(n-k). Mean np, variance np(1-p)."},
+    {"name": "Expected Value", "parent": "Probability and Statistics", "description": "E[X] = sum of x * P(X = x). Expected value is linear: E[aX + b] = aE[X] + b. Used to evaluate the average payoff of games."},
+    {"name": "Normal Distribution", "parent": "Probability and Statistics", "description": "Bell-shaped, symmetric about the mean mu with standard deviation sigma. z-score z = (x - mu)/sigma. Empirical rule: about 68% within 1 sigma, 95% within 2 sigma, 99.7% within 3 sigma."}
+  ]
+}

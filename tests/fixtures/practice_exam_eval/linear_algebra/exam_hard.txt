@@ -1,0 +1,22 @@
+MATH 1554 Linear Algebra - Midterm 2 (Practice)
+Time: 75 minutes. Show all work. Unsupported answers receive no credit.
+
+1. (9 points) Let A = [[4, 1], [2, 3]].
+   (a) (3 points) Find the characteristic polynomial of A.
+   (b) (3 points) Find both eigenvalues of A.
+   (c) (3 points) Find an eigenvector corresponding to the larger eigenvalue.
+
+2. (5 points) Determine whether the vectors (1, 2, 3), (2, 5, 7), and (1, 3, 5) are linearly independent. Justify your answer using a determinant or row reduction.
+
+3. (6 points) Use Gaussian elimination to solve the system
+   x + 2y + z = 4
+   2x + 5y + 3z = 11
+   x + 3y + 3z = 9
+
+4. (4 points) Let A be an invertible 3x3 matrix. Select ALL statements that must be true.
+   a) det(A) is nonzero
+   b) rank(A) = 3
+   c) Ax = 0 has only the trivial solution
+   d) A is symmetric
+
+5. (6 points) Prove or disprove: if A and B are 2x2 matrices with AB = 0, then A = 0 or B = 0.

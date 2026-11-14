@@ -34,8 +34,15 @@ logger.propagate = True
 
 # Initialize OpenAI client
 openai.api_key = os.getenv("OPENAI_API_KEY")
-openai.base_url = os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1/")
+openai.base_url = os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1/").rstrip('/') + '/'
 async_client = AsyncOpenAI(api_key=openai.api_key, base_url=openai.base_url)
+
+GRAPH_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "StudyGraph", "schema": {
+    "type": "object", "required": ["nodes", "relationships"], "properties": {
+        "nodes": {"type": "array", "items": {"type": "object"}},
+        "relationships": {"type": "array", "items": {"type": "object"}},
+    },
+}}}
 
 
 def update_schema(json_output: dict, global_schema: dict):
@@ -303,7 +310,8 @@ def classify_document_subject(text: str) -> str:
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=10,
@@ -392,7 +400,8 @@ def extract_center_name_from_chunk(first_chunk: str) -> Optional[str]:
     sample = (first_chunk[:3000] + "...") if len(first_chunk) > 3000 else first_chunk
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=[
                 {
                     "role": "user",
@@ -487,9 +496,8 @@ async def chat_generate_json(
             base_prompt_content = f.read()
 
     combined_text = "\n\n".join(chunks)
-    min_nodes = max(len(chunks), 10) * 10
     logger.info(
-        f"Batch {batch_num + 1}: Generating JSON for {len(chunks)} chunks of text with subject '{subject}' and minimum expected nodes: {min_nodes}"
+        f"Batch {batch_num + 1}: Generating JSON for {len(chunks)} chunks of text with subject '{subject}'"
     )
 
     # 3. Inject the JSON requirement while keeping your structural rules
@@ -548,8 +556,7 @@ async def chat_generate_json(
             }}
         ],
         "metadata": {{
-            "batch_num": {batch_num},
-            "min_nodes_expected": {min_nodes}
+            "batch_num": {batch_num}
         }}
         }}
 
@@ -557,11 +564,11 @@ async def chat_generate_json(
         1) Output ONLY JSON (one top-level object). No explanation, no backticks, no extra keys.
         2) Every node and relationship MUST include 'graphId': "{graph_id}" in their properties.
         3) Do NOT include 'topicID' (the server assigns it); include 'confidence' numeric 0.0-1.0 when available.
-        4) Do NOT deduplicate or prune: include EVERYTHING you can identify in the text. 
-        5) ABSOLUTE RULE, MOST IMPORTANT:Aim for at least {min_nodes} nodes in this batch. Each node MUST have a valid relationship to at least one other node (no orphans).
+        4) Extract distinct concepts, definitions, formulas and worked examples supported by the text. Preserve complete mathematical givens and notation in text properties.
+        5) Do not invent content or split one fact into filler nodes to meet a quota. Each node must connect to at least one other node.
         6) Ensure connectivity: prefer links to the center Topic where possible. If you can identify the center name, use it; otherwise set isCenter:true for the detected center.
         7) Names must be 1-6 words; if a node has only descriptive text use 'text' in properties and provide a short 'name' when possible.
-        8) If uncertain about fields, prefer to include them rather than omit.
+        8) Omit unsupported fields rather than guessing their values.
 
         Now, based on the template below (which preserves the original prompt details), produce the JSON object required above.
 
@@ -574,9 +581,10 @@ async def chat_generate_json(
 
     # 4. Send the prompt to GPT and parse the JSON response
     response = await async_client.chat.completions.create(
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
+        reasoning_effort="none",
         messages=[{"role": "user", "content": full_prompt}],
-        response_format={"type": "json_object"},
+        response_format=GRAPH_RESPONSE_FORMAT,
     )
     try:
         json_output = response.choices[0].message.content.strip()
@@ -588,8 +596,7 @@ async def chat_generate_json(
     except json.JSONDecodeError as e:
         logger.error(f"Batch {batch_num + 1}: Failed to parse JSON output: {str(e)}")
         logger.debug(f"Batch {batch_num + 1}: Raw GPT output: {json_output}")
-        # Return empty results on failure to parse
-        return {"nodes": [], "relationships": []}
+        raise ValueError(f'Unable to parse study material batch {batch_num + 1}') from e
 
 
 async def chat_generate_json_for_image(
@@ -600,7 +607,7 @@ async def chat_generate_json_for_image(
     center_name: Optional[str] = None,
 ) -> Dict[str, List[Dict]]:
     """
-    Generate structured JSON output from an embedded PDF image using GPT-4o vision.
+    Generate structured JSON output from an embedded PDF image using the configured vision model.
 
     Sends the image as a base64 data-URI alongside nearby page text.
     Returns the same {"nodes": [...], "relationships": [...]} format as
@@ -680,9 +687,10 @@ async def chat_generate_json_for_image(
     ext = image.get("ext", "png")
     media_type = f"image/{ext}"
 
-    # 5. Send multimodal request to GPT-4o (vision-capable model)
+    # 5. Send the multimodal request.
     response = await async_client.chat.completions.create(
-        model="gpt-4o",
+        model="gpt-6-luna",
+        reasoning_effort="none",
         messages=[
             {
                 "role": "user",
@@ -695,7 +703,7 @@ async def chat_generate_json_for_image(
                 ],
             }
         ],
-        response_format={"type": "json_object"},
+        response_format=GRAPH_RESPONSE_FORMAT,
         max_tokens=2000,
     )
 
@@ -805,7 +813,8 @@ def chat_generate_cypher(
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -829,7 +838,7 @@ def chat_generate_cypher_for_image(
     subject: Optional[str] = 'default',
 ) -> Optional[str]:
     """
-    Generate a Cypher query from an embedded PDF image using GPT-4o vision.
+    Generate a Cypher query from an embedded PDF image using the configured vision model.
 
     Sends the image as a base64 data-URI alongside nearby page text and the
     current graph schema. Returns a raw Cypher string (may have code fence
@@ -883,7 +892,8 @@ def chat_generate_cypher_for_image(
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o",
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=messages,
             max_tokens=2000,
         )
@@ -1080,7 +1090,8 @@ def chat_generate_conversation_response(user_prompt: str, graph_id: str) -> str:
 
     try:
         response = openai.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -1377,7 +1388,8 @@ async def verify_user_answer(
 
     try:
         completion = await async_client.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
         )
@@ -1622,6 +1634,8 @@ def calculate_decayed_confidence(
 
     return max(0.0, min(1.0, confidence_score - decay_amount))
 
+# Retained for standalone Neo4j callers. The HTTP API uses MongoDB-supplied
+# progress and does not call these legacy persistence helpers.
 def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
     """
     Fetches a user's confidence scores for all nodes (topics and concepts) in a given graph.
@@ -1817,12 +1831,7 @@ async def update_confidence_score(
         driver.close()
 
 
-def get_single_node_context(
-    session: neo4j.Session,
-    graph_id: str,
-    used_nodes: set,
-    confidence_dict: Dict[str, float] = None,
-) -> dict:
+def get_single_node_context(session, graph_id: str, used_nodes: set, confidence_dict: Dict[str, float] = None) -> dict:
     """
     Fetch a single node (of any type) with all its context and confidence score.
     Can fetch Topics, Definitions, Examples, Subtopics, and other node types.
@@ -1877,6 +1886,10 @@ def get_single_node_context(
         OPTIONAL MATCH (t:Topic)-[:HAS_SUBTOPIC|HAS_DEFINITION|HAS_EXAMPLE]->(n)
         WHERE t.graphId = $graph_id
         WITH n, node_labels, node_identifier, definitions, examples, subtopics, collect(DISTINCT t.name) as parent_topics
+        // Get prerequisite concepts
+        OPTIONAL MATCH (n)-[:HAS_PREREQUISITE]->(p)
+        WHERE p.graphId = $graph_id
+        WITH n, node_labels, node_identifier, definitions, examples, subtopics, parent_topics, collect(DISTINCT COALESCE(p.topicID, elementId(p))) as prerequisites
         RETURN {
             node_id: elementId(n),
             node_labels: node_labels,
@@ -1887,6 +1900,7 @@ def get_single_node_context(
             examples: examples,
             subtopics: subtopics,
             parent_topics: parent_topics,
+            prerequisites: prerequisites,
             exposure_count: COALESCE(n.exposure_count, 0),
             node_identifier: node_identifier
         } as nodeInfo
@@ -1897,6 +1911,9 @@ def get_single_node_context(
 
     if not nodes:
         return None
+
+    PREREQUISITE_TRIGGER_THRESHOLD = 0.30
+    PREREQUISITE_REVIEW_THRESHOLD = 0.50
 
     # # Prioritize concepts based on their confidence scores
     if confidence_dict:
@@ -1919,11 +1936,38 @@ def get_single_node_context(
             else:
                 other_nodes.append((record, confidence))
 
-        #priority 1: select weakest concepts first
+        # Priority 1: Select the weakest concept first
         if low_confidence_nodes:
-            selected_record = min(
-                low_confidence_nodes, key = lambda item: item[1]
-            )[0]
+            selected_record, lowest_confidence = min(
+                low_confidence_nodes,
+                key=lambda item: item[1]
+            )
+
+            # Check prerequisites only when confidence is below 30%
+            if lowest_confidence < PREREQUISITE_TRIGGER_THRESHOLD:
+                prerequisites = selected_record["nodeInfo"].get(
+                    "prerequisites", []
+                )
+                prerequisite_candidates = []
+
+                for record in nodes:
+                    info = record["nodeInfo"]
+                    concept_id = info.get("topicID") or info.get("node_id")
+                    confidence = confidence_dict.get(concept_id)
+
+                    if (
+                        concept_id in prerequisites
+                        and confidence is not None
+                        and confidence <= PREREQUISITE_REVIEW_THRESHOLD
+                    ):
+                        prerequisite_candidates.append((record, confidence))
+
+                # Prioritize the weakest prerequisite if one needs review
+                if prerequisite_candidates:
+                    selected_record = min(
+                        prerequisite_candidates,
+                        key=lambda item: item[1]
+                    )[0]
         #priority 2: select unassessed topics after finished all weak ones
         elif unassessed_nodes:
             # Prioritize unassessed concepts with the most supporting context
@@ -2182,8 +2226,10 @@ def generate_langchain_questions(
         with driver.session() as session:
             llm = ChatOpenAI(
                 temperature=0.7,
-                model="gpt-4o-mini",
+                model="gpt-6-luna",
+                reasoning_effort="none",
                 api_key=os.getenv("OPENAI_API_KEY"),
+                base_url=os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1/"),
             )
             used_topics = set()
             questions = []
@@ -2281,73 +2327,7 @@ def generate_langchain_questions(
                     difficulty = random.choice(["basic", "medium", "complex"])
                     logger.debug(f"Using specified question type: {selected_type}")
                 else:
-                    # For mixed mode, ensure balanced distribution of question types
-                    # Strategy: For first 3 questions, guarantee one of each type
-                    # After that, ensure balanced distribution
-                    questions_generated = len(questions)
-
-                    # Find which types haven't been used yet
-                    unused_types = [
-                        qt for qt in all_question_types if question_types_used[qt] == 0
-                    ]
-
-                    if questions_generated < 3:
-                        # First 3 questions: MUST use a type that hasn't been used yet
-                        if unused_types:
-                            # Force selection from unused types only
-                            selected_type = random.choice(unused_types)
-                            logger.info(
-                                f"Mixed mode (first 3, Q{questions_generated + 1}): forcing unused type {selected_type} (unused: {unused_types}, used: {[qt for qt in all_question_types if question_types_used[qt] > 0]})"
-                            )
-                        else:
-                            # All types used in first 3 (shouldn't happen, but handle it)
-                            min_count = min(question_types_used.values())
-                            underrepresented_types = [
-                                qt
-                                for qt in all_question_types
-                                if question_types_used[qt] == min_count
-                            ]
-                            selected_type = (
-                                random.choice(underrepresented_types)
-                                if underrepresented_types
-                                else random.choice(all_question_types)
-                            )
-                            logger.warning(
-                                f"Mixed mode (first 3, Q{questions_generated + 1}): all types used, selecting from underrepresented: {selected_type}"
-                            )
-                    else:
-                        # After first 3, ensure balanced distribution
-                        min_count = min(question_types_used.values())
-                        max_count = max(question_types_used.values())
-
-                        # Find types that are underrepresented (have the minimum count)
-                        underrepresented_types = [
-                            qt
-                            for qt in all_question_types
-                            if question_types_used[qt] == min_count
-                        ]
-
-                        # Always prefer underrepresented types to maintain balance
-                        if len(underrepresented_types) > 0:
-                            # If there's any imbalance, ALWAYS pick from underrepresented
-                            if max_count > min_count:
-                                # 100% chance to pick from underrepresented types when imbalanced
-                                selected_type = random.choice(underrepresented_types)
-                                logger.info(
-                                    f"Mixed mode (Q{questions_generated + 1}): selected underrepresented {selected_type} (min={min_count}, max={max_count}, underrepresented: {underrepresented_types})"
-                                )
-                            else:
-                                # Balanced, pick randomly from all
-                                selected_type = random.choice(underrepresented_types)
-                                logger.info(
-                                    f"Mixed mode (Q{questions_generated + 1}): balanced selection {selected_type}"
-                                )
-                        else:
-                            # Fallback (shouldn't happen)
-                            selected_type = random.choice(all_question_types)
-                            logger.warning(
-                                f"Mixed mode (Q{questions_generated + 1}): fallback random selection {selected_type}"
-                            )
+                    selected_type = random.choice(all_question_types)
 
                     # Randomize difficulty
                     difficulty = random.choice(["basic", "medium", "complex"])
