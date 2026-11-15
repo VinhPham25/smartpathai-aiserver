@@ -176,7 +176,7 @@ def chat_generate_cypher_for_image(
     response = openai_client.chat.completions.create(
         model="gpt-4o",
         messages=messages,
-        max_tokens=2000
+        max_completion_tokens=2000
     )
     return response.choices[0].message.content
 ```

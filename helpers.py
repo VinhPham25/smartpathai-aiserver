@@ -5,7 +5,6 @@ import os
 import random
 import re
 import time
-from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
 
 import neo4j
@@ -93,7 +92,7 @@ def get_schema_summary(global_schema: dict) -> str:
     """
 
 
-def get_graph_subject(graph_id: str) -> Optional[str]:
+def get_graph_subject(graph_id: str) -> str | None:
     """
     Retrieve the subject type for a graph from Neo4j metadata.
 
@@ -127,7 +126,7 @@ def get_graph_subject(graph_id: str) -> Optional[str]:
                 return None
     except Exception as e:
         logger.warning(
-            f"Error retrieving subject for graph {graph_id}: {str(e)}, using 'default'"
+            f"Error retrieving subject for graph {graph_id}: {e!s}, using 'default'"
         )
         return None
     finally:
@@ -156,7 +155,7 @@ def store_graph_metadata(graph_id: str, subject: str):
             )
             logger.info(f"Stored metadata for graph {graph_id}: subject={subject}")
     except Exception as e:
-        logger.error(f"Error storing metadata for graph {graph_id}: {str(e)}")
+        logger.error(f"Error storing metadata for graph {graph_id}: {e!s}")
         raise
     finally:
         driver.close()
@@ -315,7 +314,7 @@ def classify_document_subject(text: str) -> str:
             reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
-            max_tokens=10,
+            max_completion_tokens=10,
         )
 
         subject = response.choices[0].message.content.strip().lower()
@@ -330,7 +329,7 @@ def classify_document_subject(text: str) -> str:
         logger.info(f"Document classified as subject: {subject}")
         return subject
     except Exception as e:
-        logger.error(f"Error classifying document subject: {str(e)}")
+        logger.error(f"Error classifying document subject: {e!s}")
         return "default"
 
 
@@ -374,11 +373,11 @@ def load_prompt_file(subject: str) -> str:
             logger.error(f"Base prompt file not found: {base_path}")
             raise ValueError(f"Could not load prompt file for subject: {subject}")
     except Exception as e:
-        logger.error(f"Error loading prompt file {filepath}: {str(e)}")
+        logger.error(f"Error loading prompt file {filepath}: {e!s}")
         raise
 
 
-def extract_center_name_from_chunk(first_chunk: str) -> Optional[str]:
+def extract_center_name_from_chunk(first_chunk: str) -> str | None:
     """
     Extract a single main-topic phrase from the first chunk of a document.
     Used so all chunks can MERGE the same center Topic.
@@ -423,13 +422,13 @@ def extract_center_name_from_chunk(first_chunk: str) -> Optional[str]:
 
 
 async def chat_generate_json(
-    chunks: List[str],
+    chunks: list[str],
     global_schema: dict,
     graph_id: str,
     subject: str,
     batch_num: int,
-    center_name: Optional[str] = None,
-) -> Dict[str, List[Dict]]:
+    center_name: str | None = None,
+) -> dict[str, list[dict]]:
     """
     Generate structured JSON output from text chunks using subject-specific prompts.
     This function is designed to replace chat_generate_cypher for better structured output and more robust handling of LLM responses.
@@ -595,18 +594,18 @@ async def chat_generate_json(
         )
         return data
     except json.JSONDecodeError as e:
-        logger.error(f"Batch {batch_num + 1}: Failed to parse JSON output: {str(e)}")
+        logger.error(f"Batch {batch_num + 1}: Failed to parse JSON output: {e!s}")
         logger.debug(f"Batch {batch_num + 1}: Raw GPT output: {json_output}")
         raise ValueError(f'Unable to parse study material batch {batch_num + 1}') from e
 
 
 async def chat_generate_json_for_image(
-    image: Dict,
+    image: dict,
     context_text: str,
     graph_id: str,
     subject: str,
-    center_name: Optional[str] = None,
-) -> Dict[str, List[Dict]]:
+    center_name: str | None = None,
+) -> dict[str, list[dict]]:
     """
     Generate structured JSON output from an embedded PDF image using the configured vision model.
 
@@ -705,7 +704,7 @@ async def chat_generate_json_for_image(
             }
         ],
         response_format=GRAPH_RESPONSE_FORMAT,
-        max_tokens=2000,
+        max_completion_tokens=2000,
     )
 
     try:
@@ -718,7 +717,7 @@ async def chat_generate_json_for_image(
         return data
     except json.JSONDecodeError as e:
         logger.error(
-            f"Image page {image['page']}: Failed to parse JSON output: {str(e)}"
+            f"Image page {image['page']}: Failed to parse JSON output: {e!s}"
         )
         logger.debug(f"Image page {image['page']}: Raw GPT output: {json_output}")
         return {"nodes": [], "relationships": []}
@@ -731,8 +730,8 @@ def chat_generate_cypher(
     text: str,
     global_schema: dict,
     graph_id: str,
-    subject: Optional[str] = None,
-    center_name: Optional[str] = None,
+    subject: str | None = None,
+    center_name: str | None = None,
 ) -> str:
     """
     Generate a Cypher query from text using subject-specific prompts.
@@ -770,7 +769,7 @@ def chat_generate_cypher(
             try:
                 store_graph_metadata(graph_id, subject)
             except Exception as e:
-                logger.warning(f"Could not store subject metadata: {str(e)}")
+                logger.warning(f"Could not store subject metadata: {e!s}")
 
     # Ensure subject is not None
     if not subject:
@@ -781,7 +780,7 @@ def chat_generate_cypher(
         prompt_template = load_prompt_file(subject)
     except Exception as e:
         logger.error(
-            f"Error loading prompt file for subject '{subject}': {str(e)}, using default"
+            f"Error loading prompt file for subject '{subject}': {e!s}, using default"
         )
         prompt_template = load_prompt_file("default")
 
@@ -824,7 +823,7 @@ def chat_generate_cypher(
         return cypher_query
 
     except Exception as e:
-        logger.error(f"Error generating Cypher query: {str(e)}")
+        logger.error(f"Error generating Cypher query: {e!s}")
         raise  # Re-raise the exception to handle it in the API
 
 
@@ -832,12 +831,12 @@ def chat_generate_cypher(
     "This function is being replaced by chat_generate_json_for_image which provides structured JSON output instead of raw Cypher."
 )
 def chat_generate_cypher_for_image(
-    image: Dict,
+    image: dict,
     context_text: str,
-    global_schema: Dict,
+    global_schema: dict,
     graph_id: str,
-    subject: Optional[str] = 'default',
-) -> Optional[str]:
+    subject: str | None = 'default',
+) -> str | None:
     """
     Generate a Cypher query from an embedded PDF image using the configured vision model.
 
@@ -896,7 +895,7 @@ def chat_generate_cypher_for_image(
             model="gpt-6-luna",
             reasoning_effort="none",
             messages=messages,
-            max_tokens=2000,
+            max_completion_tokens=2000,
         )
         cypher_query = response.choices[0].message.content.strip()
         update_schema(cypher_query, global_schema)
@@ -1026,7 +1025,7 @@ def get_relevant_graph_context(
             )
 
     except Exception as e:
-        logger.error(f"Error getting relevant graph context: {str(e)}")
+        logger.error(f"Error getting relevant graph context: {e!s}")
         # Fallback to empty context
         return "Unable to retrieve graph context."
     finally:
@@ -1056,7 +1055,7 @@ def chat_generate_conversation_response(user_prompt: str, graph_id: str) -> str:
         graph_context = get_relevant_graph_context(graph_id, user_prompt, max_nodes=15)
     except Exception as e:
         logger.warning(
-            f"Error getting relevant context, using minimal context: {str(e)}"
+            f"Error getting relevant context, using minimal context: {e!s}"
         )
         graph_context = "Graph context unavailable."
 
@@ -1100,7 +1099,7 @@ def chat_generate_conversation_response(user_prompt: str, graph_id: str) -> str:
         return chatbot_response
 
     except Exception as e:
-        logger.error(f"Error generating Chatbot Response: {str(e)}")
+        logger.error(f"Error generating Chatbot Response: {e!s}")
         raise  # Re-raise the exception to handle it in the API
 
 
@@ -1205,7 +1204,7 @@ Examples (question: "What is the first stage of cellular respiration?"):
         )
         reply = response.choices[0].message.content.strip()
     except Exception as e:
-        logger.error(f"Error generating quiz clarification: {str(e)}")
+        logger.error(f"Error generating quiz clarification: {e!s}")
         raise
 
     # ponytail: only catches the answer's exact wording; paraphrases rely on the prompt above.
@@ -1243,7 +1242,7 @@ def remove_code_block_markers(text: str, language: str = "cypher") -> str:
     return cleaned_text
 
 
-def showGraph(graph_id: str) -> Dict[str, List[Dict]]:
+def showGraph(graph_id: str) -> dict[str, list[dict]]:
     """
     Fetches all nodes and relationships for a given graph_id from Neo4j and returns them in a structured format suitable for visualization or further processing.
 
@@ -1327,7 +1326,7 @@ def showGraph(graph_id: str) -> Dict[str, List[Dict]]:
         return {"nodes": nodes, "relationships": relationships}
 
     except Exception as e:
-        logger.error(f"Error fetching graph data: {str(e)}")
+        logger.error(f"Error fetching graph data: {e!s}")
         raise
 
     finally:
@@ -1353,7 +1352,7 @@ def get_driver() -> GraphDatabase.driver:
 
 async def verify_user_answer(
     question: str, user_answer: str, correct_answer: str
-) -> Tuple[bool, str, Optional[str]]:
+) -> tuple[bool, str, str | None]:
     """
     Verifies a user's answer using OpenAI's GPT model, providing a score, feedback, and a potential follow-up question.
 
@@ -1407,7 +1406,7 @@ async def verify_user_answer(
         return is_correct, feedback, follow_up_question
 
     except Exception as e:
-        logger.error(f"Error verifying answer with OpenAI: {str(e)}")
+        logger.error(f"Error verifying answer with OpenAI: {e!s}")
         raise
 
 
@@ -1419,7 +1418,7 @@ RELATION_QUESTIONS = {
 }
 
 
-def get_random_question(session, existing_questions, graph_id) -> Optional[str]:
+def get_random_question(session, existing_questions, graph_id) -> str | None:
     """
     Generate a random natural language question based on a specific relationship type from the graph.
 
@@ -1473,7 +1472,7 @@ def get_random_question(session, existing_questions, graph_id) -> Optional[str]:
     return None
 
 
-def generate_questions(graph_id: str) -> List[str]:
+def generate_questions(graph_id: str) -> list[str]:
     """
     Generate 5 unique natural language questions based on the graph data for a given graph_id.
 
@@ -1506,7 +1505,7 @@ def generate_questions(graph_id: str) -> List[str]:
 
 def get_random_question_with_answer(
     session: neo4j.Session, existing_questions: set, graph_id: str
-) -> Optional[Tuple[str, str, str]]:
+) -> tuple[str, str, str] | None:
     """
     Generate a random natural language question based on a specific relationship type from the graph, ensuring it is unique compared to existing questions. Also retrieves the correct answer from the graph to be used for question-answer pairs.
 
@@ -1564,7 +1563,7 @@ def get_random_question_with_answer(
     return None
 
 
-def generate_questions_with_answers(graph_id: str) -> List[Dict]:
+def generate_questions_with_answers(graph_id: str) -> list[dict]:
     """
     Generate 5 unique natural language questions along with their correct answers based on the graph data for a given graph_id.
 
@@ -1637,7 +1636,7 @@ def calculate_decayed_confidence(
 
 # Retained for standalone Neo4j callers. The HTTP API uses MongoDB-supplied
 # progress and does not call these legacy persistence helpers.
-def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
+def get_user_progress(user_id: str, graph_id: str) -> dict[str, float]:
     """
     Fetches a user's confidence scores for all nodes (topics and concepts) in a given graph.
 
@@ -1686,7 +1685,7 @@ def get_user_progress(user_id: str, graph_id: str) -> Dict[str, float]:
             )
             return progress_dict
     except Exception as e:
-        logger.error(f"Error fetching user progress: {str(e)}")
+        logger.error(f"Error fetching user progress: {e!s}")
         return {}
     finally:
         driver.close()
@@ -1826,13 +1825,13 @@ async def update_confidence_score(
             )
 
     except Exception as e:
-        logger.error(f"Error updating confidence score: {str(e)}")
+        logger.error(f"Error updating confidence score: {e!s}")
         raise
     finally:
         driver.close()
 
 
-def get_single_node_context(session, graph_id: str, used_nodes: set, confidence_dict: Dict[str, float] = None) -> dict:
+def get_single_node_context(session, graph_id: str, used_nodes: set, confidence_dict: dict[str, float] = None) -> dict:
     """
     Fetch a single node (of any type) with all its context and confidence score.
     Can fetch Topics, Definitions, Examples, Subtopics, and other node types.
@@ -2085,7 +2084,7 @@ def get_single_topic_context(
     session: neo4j.Session,
     graph_id: str,
     used_topics: set,
-    confidence_dict: Dict[str, float] = None,
+    confidence_dict: dict[str, float] = None,
 ) -> dict:
     """
     Alias for get_single_node_context for backward compatibility
@@ -2116,7 +2115,7 @@ def get_single_topic_context(
 
 def select_question_type_by_confidence(
     confidence_score: float, randomize: bool = False
-) -> Tuple[str, str]:
+) -> tuple[str, str]:
     """
     Select question type and difficulty based on confidence score:
     - Low confidence (0.0 - 0.4): True/False or basic MCQ
@@ -2180,7 +2179,7 @@ def update_topic_exposure(session: neo4j.Session, graph_id: str, topic_name: str
         )
 
 
-def shuffle_mcq_options(options: List[str], correct_answer: str) -> Tuple[List[str], str]:
+def shuffle_mcq_options(options: list[str], correct_answer: str) -> tuple[list[str], str]:
     """
     Shuffle "A) ..."-style MCQ options and return (relabeled options, new correct letter).
     The LLM tends to put the right answer at A; this spreads it across A-D.
@@ -2206,9 +2205,9 @@ def shuffle_mcq_options(options: List[str], correct_answer: str) -> Tuple[List[s
 def generate_langchain_questions(
     graph_id: str,
     num_questions: int = 5,
-    progress_dict: Dict = None,
-    question_type: Optional[str] = None,
-) -> List[dict]:
+    progress_dict: dict = None,
+    question_type: str | None = None,
+) -> list[dict]:
     """
     Generate mixed questions using LangChain with confidence-based topic selection and difficulty.
 
@@ -2513,10 +2512,8 @@ def generate_langchain_questions(
                     response = llm.invoke(messages)
                     # Get and clean up the response text
                     response_text = response.content.strip()
-                    if response_text.startswith("```json"):
-                        response_text = response_text[7:]
-                    if response_text.endswith("```"):
-                        response_text = response_text[:-3]
+                    response_text = response_text.removeprefix("```json")
+                    response_text = response_text.removesuffix("```")
                     response_text = response_text.strip()
 
                     node_name = topic_data.get("node_name") or topic_data.get(
@@ -2588,26 +2585,26 @@ def generate_langchain_questions(
 
                 except json.JSONDecodeError as e:
                     logger.error(
-                        f"Failed to parse JSON after {len(questions)} questions: {str(e)}"
+                        f"Failed to parse JSON after {len(questions)} questions: {e!s}"
                     )
                     logger.error(f"Raw response: {response_text}")
                     continue
                 except Exception as e:
                     logger.error(
-                        f"Error generating question after {len(questions)} questions: {str(e)}"
+                        f"Error generating question after {len(questions)} questions: {e!s}"
                     )
                     continue
 
             return questions
 
     except Exception as e:
-        logger.error(f"Error in generate_langchain_questions: {str(e)}")
+        logger.error(f"Error in generate_langchain_questions: {e!s}")
         raise
     finally:
         driver.close()
 
 
-def search_graph_nodes(graph_id: str, query: str) -> List[str]:
+def search_graph_nodes(graph_id: str, query: str) -> list[str]:
     """
     Perform basic keyword search on graph nodes.
     Searches in node names, text, descriptions, and other text properties.
@@ -2690,14 +2687,10 @@ def search_graph_nodes(graph_id: str, query: str) -> List[str]:
                         if (
                             record.get("name")
                             and query_lower in str(record["name"]).lower()
-                        ):
-                            found = True
-                        elif (
+                        ) or (
                             record.get("text")
                             and query_lower in str(record["text"]).lower()
-                        ):
-                            found = True
-                        elif (
+                        ) or (
                             record.get("topicID")
                             and query_lower in str(record["topicID"]).lower()
                         ):
@@ -2715,13 +2708,13 @@ def search_graph_nodes(graph_id: str, query: str) -> List[str]:
 
             return node_ids
     except Exception as e:
-        logger.error(f"Error in search_graph_nodes: {str(e)}")
+        logger.error(f"Error in search_graph_nodes: {e!s}")
         raise
     finally:
         driver.close()
 
 
-def generate_embedding(text: str) -> List[float]:
+def generate_embedding(text: str) -> list[float]:
     """
     Generate embedding vector for given text using OpenAI's embedding model.
 
@@ -2747,7 +2740,7 @@ def generate_embedding(text: str) -> List[float]:
 
         return embedding
     except Exception as e:
-        logger.error(f"Error generating embedding: {str(e)}")
+        logger.error(f"Error generating embedding: {e!s}")
         raise
 
 
@@ -2827,20 +2820,20 @@ def store_node_embeddings(graph_id: str):
                     )
                 except Exception as e:
                     logger.error(
-                        f"Error generating/storing embedding for node {node_id}: {str(e)}"
+                        f"Error generating/storing embedding for node {node_id}: {e!s}"
                     )
                     continue  # Continue with next node if this one fails
 
             logger.info(f"Completed embedding generation for graph {graph_id}")
 
     except Exception as e:
-        logger.error(f"Error storing node embeddings: {str(e)}")
+        logger.error(f"Error storing node embeddings: {e!s}")
         raise
     finally:
         driver.close()
 
 
-def cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
+def cosine_similarity(vec1: list[float], vec2: list[float]) -> float:
     """
     Calculate cosine similarity between two vectors.
 
@@ -2867,7 +2860,7 @@ def cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
 
 def semantic_search_graph_nodes(
     graph_id: str, query: str, top_k: int = 10
-) -> List[Tuple[str, float]]:
+) -> list[tuple[str, float]]:
     """
     Perform semantic search using embeddings.
     Automatically generates embeddings if they don't exist.
@@ -2974,7 +2967,7 @@ def semantic_search_graph_nodes(
                     )
                 except Exception as e:
                     logger.warning(
-                        f"Error calculating similarity for node {node_id}: {str(e)}"
+                        f"Error calculating similarity for node {node_id}: {e!s}"
                     )
                     continue
 
@@ -2989,7 +2982,7 @@ def semantic_search_graph_nodes(
             return top_results
 
     except Exception as e:
-        logger.error(f"Error in semantic_search_graph_nodes: {str(e)}")
+        logger.error(f"Error in semantic_search_graph_nodes: {e!s}")
         raise
     finally:
         driver.close()
