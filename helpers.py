@@ -1032,13 +1032,16 @@ def get_relevant_graph_context(
         driver.close()
 
 
-def chat_generate_conversation_response(user_prompt: str, graph_id: str) -> str:
+def chat_generate_conversation_response(
+    user_prompt: str, graph_id: str, focused_concept: str | None = None
+) -> str:
     """
     Generate a natural language response to a user's prompt using relevant graph context and subject-specific prompts.
 
     Args:
         user_prompt (str): The user's question or statement to respond to.
         graph_id (str): The unique identifier for the graph to search within.
+        focused_concept (str | None): Label of the concept node the student selected in the graph, if any.
 
     Returns:
         str: The generated chatbot response.
@@ -1050,9 +1053,20 @@ def chat_generate_conversation_response(user_prompt: str, graph_id: str) -> str:
 
     openai.api_key = api_key
 
+    focus_section = "None"
+    retrieval_query = user_prompt
+    if focused_concept:
+        # Retrieve around the selected concept too, so its neighbourhood is in context
+        retrieval_query = f"{focused_concept} {user_prompt}"
+        focus_section = (
+            f"\n    Selected concept: {focused_concept}\n"
+            "    The student has selected this concept in the knowledge graph. Treat it as the main subject of the question "
+            "when the prompt is vague, such as 'explain this' or 'more detail'.\n"
+        )
+
     # Get only relevant graph context instead of entire graph
     try:
-        graph_context = get_relevant_graph_context(graph_id, user_prompt, max_nodes=15)
+        graph_context = get_relevant_graph_context(graph_id, retrieval_query, max_nodes=15)
     except Exception as e:
         logger.warning(
             f"Error getting relevant context, using minimal context: {str(e)}"
@@ -1084,7 +1098,7 @@ def chat_generate_conversation_response(user_prompt: str, graph_id: str) -> str:
 
     Relevant Graph Information:
     {graph_context}
-
+    {focus_section}
     User Prompt: {user_prompt}
     """
 
