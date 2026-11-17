@@ -1,6 +1,6 @@
 ARG TARGETPLATFORM
 
-FROM --platform=$TARGETPLATFORM python:3.11-slim AS builder
+FROM python:3.11-slim AS builder
 WORKDIR /build
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -12,7 +12,7 @@ RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip \
     && /opt/venv/bin/pip install -r requirements.txt
 
-FROM --platform=$TARGETPLATFORM python:3.11-slim AS runtime
+FROM python:3.11-slim AS runtime
 WORKDIR /app
 
 ENV PATH="/opt/venv/bin:${PATH}" \

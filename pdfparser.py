@@ -1,13 +1,12 @@
-import fitz  # PyMuPDF
 import io
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
 import pdfplumber
+import pymupdf
 from dotenv import load_dotenv
 from google.api_core.client_options import ClientOptions
 from google.cloud import documentai
@@ -20,9 +19,9 @@ class PDFParser:
     def __init__(
         self,
         pdf_path: str,
-        header_height: Optional[float] = 0.1,
-        footer_height: Optional[float] = 0.1,
-        max_workers: Optional[int] = 8,
+        header_height: float | None = 0.1,
+        footer_height: float | None = 0.1,
+        max_workers: int | None = 8,
     ):
         """
         Initialize the PDF parser
@@ -94,7 +93,7 @@ class PDFParser:
 
     def _extract_with_document_ai(
         self,
-    ) -> Dict[str, Union[List[str], List[pd.DataFrame]]]:
+    ) -> dict[str, list[str] | list[pd.DataFrame]]:
         """
         Send the entire PDF to Google Document AI and reconstruct page-level text.
 
@@ -145,7 +144,7 @@ class PDFParser:
         result = client.process_document(request=request)
         document = result.document
 
-        all_text: List[str] = []
+        all_text: list[str] = []
         for page in document.pages:
             page_text = ""
 
@@ -184,7 +183,7 @@ class PDFParser:
         page_index: int,
         header_height: float,
         footer_height: float,
-    ) -> Tuple[int, Optional[str], List[pd.DataFrame], bool]:
+    ) -> tuple[int, str | None, list[pd.DataFrame], bool]:
         """
         Extract one page from an in-memory PDF.
 
@@ -216,7 +215,7 @@ class PDFParser:
             cropped = page.within_bbox(bounding_box)
 
             # Extract tables first
-            tables: List[pd.DataFrame] = []
+            tables: list[pd.DataFrame] = []
             for raw in cropped.extract_tables() or []:
                 if raw and raw[0]:
                     df = pd.DataFrame(raw[1:], columns=raw[0])
@@ -230,7 +229,7 @@ class PDFParser:
     # Public extraction API
     # ------------------------------------------------------------------
 
-    def extract_images(self, min_width: int = 100, min_height: int = 100) -> List[Dict]:
+    def extract_images(self, min_width: int = 100, min_height: int = 100) -> list[dict]:
         """
         Extract embedded images from the PDF using PyMuPDF.
         Respects the same header/footer exclusion zones as extract_content().
@@ -248,10 +247,10 @@ class PDFParser:
                 width  (int)   — pixel width
                 height (int)   — pixel height
         """
-        images: List[Dict] = []
+        images: list[dict] = []
         seen_xrefs: set = set()
         try:
-            doc = fitz.open(self.pdf_path)
+            doc = pymupdf.open(self.pdf_path)
         except Exception as e:
             logger.error(f"PyMuPDF could not open PDF for image extraction: {e}")
             return images
@@ -303,7 +302,7 @@ class PDFParser:
             doc.close()
         return images
 
-    def extract_content(self) -> Dict[str, Union[List[str], List[pd.DataFrame]]]:
+    def extract_content(self) -> dict[str, list[str] | list[pd.DataFrame]]:
         """
         Extract all text and tables from the PDF using a thread pool.
         Caches results after first extraction to speed up subsequent calls.
@@ -341,7 +340,7 @@ class PDFParser:
 
             logger.info(f"Extracting {page_count} pages ({self.max_workers} workers)")
 
-            results: Dict[int, Tuple] = {}
+            results: dict[int, tuple] = {}
             with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
                 futures = {
                     pool.submit(
@@ -361,8 +360,8 @@ class PDFParser:
                         logger.error(f"Page {index} failed: {e}")
                         results[index] = (index, None, [])
 
-            all_text: List[str] = []
-            all_tables: List[pd.DataFrame] = []
+            all_text: list[str] = []
+            all_tables: list[pd.DataFrame] = []
             for index in sorted(results.keys()):
                 _, text, tables = results[index]
                 if text:
@@ -388,7 +387,7 @@ class PDFParser:
         content = self.extract_content()
         return "\n\n".join(content["text"])
 
-    def get_tables(self) -> List[pd.DataFrame]:
+    def get_tables(self) -> list[pd.DataFrame]:
         """
         Get list of tables from the PDF
 
