@@ -526,6 +526,9 @@ async def generate_conversation_response(
     graph_id: str = Query(
         ..., description="The unique identifier of the graph to use for context."
     ),
+    focused_concept: str | None = Query(
+        None, description="Concept node the student has selected in the graph, if any."
+    ),
 ) -> JSONResponse:
     """
     /generate-conversation-response endpoint - generates a response to a user's question using the knowledge graph as context.
@@ -572,7 +575,9 @@ async def generate_conversation_response(
         # Prepare a fresh schema (not strictly needed for chat_generate_conversation_response, but for consistency)
 
         # Call the LLM-powered conversation response generator
-        response = chat_generate_conversation_response(user_input, graph_id)
+        response = chat_generate_conversation_response(
+            user_input, graph_id, focused_concept=focused_concept
+        )
         return JSONResponse(
             {"status": "success", "message": response, "graph_id": graph_id}
         )
