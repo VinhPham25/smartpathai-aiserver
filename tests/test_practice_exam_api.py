@@ -3,7 +3,11 @@ import asyncio
 import io
 import os
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
+
+from langchain_core.messages import AIMessage
+
+import practice_exam as pe
 
 # Importing helpers creates an OpenAI client but performs no calls. Explicit test config
 # avoids loading the real key/Neo4j settings when running from a mounted checkout.
@@ -12,7 +16,7 @@ with patch.dict(os.environ, {'OPENAI_API_KEY': 'local-test-placeholder',
                             'NEO4J_USERNAME': 'neo4j', 'NEO4J_PASSWORD': 'local-test'}):
     import api
 from fastapi import HTTPException, UploadFile
-from tests.test_practice_exam import graph, exam
+from tests.test_practice_exam import blueprint, graph, exam
 from upload_parsing import parse_uploaded_pdf
 from pathlib import Path
 
@@ -53,6 +57,26 @@ class EndpointTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as raised:
                 asyncio.run(api.generate_practice_exam_endpoint('owned-graph', upload))
         self.assertEqual(raised.exception.status_code, 503)
+
+    def test_runtime_sandbox_outage_is_503_after_readiness_succeeds(self):
+        upload = UploadFile(filename='sample.pdf', file=io.BytesIO(b'%PDF-test'))
+        model = Mock()
+        model.bind_tools.return_value = model
+        model.invoke.return_value = AIMessage(content='', tool_calls=[{
+            'id': 'execution', 'name': 'execute_python', 'args': {'code': 'answer = 42'}}])
+        with patch.object(api, 'parse_uploaded_pdf', new=AsyncMock(return_value={'text': ['sample']})), \
+             patch.object(api, 'showGraph', return_value=graph()), \
+             patch.object(pe, 'require_sandbox_ready') as ready, \
+             patch.object(pe, 'extract_exam_format', return_value=blueprint()), \
+             patch.object(pe, '_map_questions', return_value={'q1': ['n1']}), \
+             patch.object(pe, '_llm', return_value=model), \
+             patch.object(pe, 'execute_python', return_value={
+                 'ok': False, 'unavailable': True, 'error': 'OS isolation failed'}) as execute:
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(api.generate_practice_exam_endpoint('owned-graph', upload))
+        self.assertEqual(raised.exception.status_code, 503)
+        ready.assert_called_once_with()
+        execute.assert_called_once_with('answer = 42')
 
     def test_health_reports_sandbox_readiness(self):
         with patch.object(api, 'require_sandbox_ready'):

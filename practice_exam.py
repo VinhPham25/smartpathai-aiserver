@@ -788,6 +788,8 @@ def generate_practice_exam(graph: dict, exam_text: str, page_images=None) -> dic
             if not slot.error and not slot.requires_visual and not mappings.get(slot.id):
                 raise ValueError('No usable supporting concept mapping')
             return generate(job)
+        except SandboxUnavailable:
+            raise
         except Exception:
             logger.exception('Question %s generation failed; excluding it', slot.label)
             return ExamQuestion(id=slot.id, label=slot.label, stem='', concept_ids=[], parts=[],
