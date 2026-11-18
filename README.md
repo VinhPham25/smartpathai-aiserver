@@ -186,6 +186,25 @@ Not proxied (Python-only unless you call them yourself): `/list-graphs`, `/delet
 
 Node `/chat/*` is Mongo chat history, **not** this `/chat` alias.
 
+## Practice-exam diagrams
+
+Sample-exam pages are supplied to vision extraction as full-page images. Questions
+can retain one structured `diagram`: a linear-axis line/scatter `plot`, or a
+`node_link` network, tree or flowchart. Generation creates new diagram givens
+together with the question and key; numerical tasks use the existing Python
+sandbox. Express validates and stores the diagram with the exam, and React draws
+it as SVG. Existing text-only saved exams remain compatible with schema version 2.
+
+Unreadable essential givens and unsupported visual types still produce an
+unavailable question, excluded from scoring. Self-loops and opposite-direction
+arrows are supported, including Markov-chain diagrams. Per-question extraction,
+mapping and generation errors exclude the affected question instead of aborting
+the exam. Specialized circuit symbols, molecular structures, anatomy, multiple
+figures per question, and logarithmic axes are not supported by these schemas.
+
+Deterministic checks: `python -m pytest tests/test_practice_exam_diagrams.py`.
+These mock model calls and do not measure live vision accuracy.
+
 ## Tests
 
 ```bash

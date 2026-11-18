@@ -299,7 +299,7 @@ class PracticeExamTests(unittest.TestCase):
                         pe._Mapping(concept_ids=['invented'])]:
             model = FakeModel()
             with patch.object(model, 'invoke', side_effect=lambda prompt: model.schema(q1=mapping)), patch.object(pe, '_llm', return_value=model):
-                with self.assertRaises(ValueError): pe._map_questions(blueprint(), nodes, relationships)
+                self.assertEqual(pe._map_questions(blueprint(), nodes, relationships), {})
 
     def test_mapping_gaps_are_advisory_when_supporting_nodes_exist(self):
         nodes, relationships = pe.graph_material(graph())
@@ -449,7 +449,8 @@ class PracticeExamTests(unittest.TestCase):
                     value.sections[0].questions[0].groups[0].item_count = 8
                 return value
         with patch.object(pe, '_llm', side_effect=lambda *args, **kwargs: CollapsedModel()):
-            with self.assertRaises(ValueError): pe.extract_exam_format('Eight separate rows')
+            extracted = pe.extract_exam_format('Eight separate rows')
+        self.assertTrue(extracted.sections[0].questions[0].error)
 
     def test_repeated_default_sections_merge_and_source_ids_are_normalized(self):
         class RepeatedSections(FakeModel):
@@ -635,8 +636,8 @@ answer = {'stem': f'{mass} g in {volume} L', 'q1-a': {
                         value.sections[0].questions[0].groups[0].item_points = points
                     return value
             with self.subTest(points=points), patch.object(pe, '_llm', return_value=PointModel()):
-                with self.assertRaises(ValueError):
-                    pe.extract_exam_format('Invalid point allocation')
+                extracted = pe.extract_exam_format('Invalid point allocation')
+                self.assertTrue(extracted.sections[0].questions[0].error)
 
 
 if __name__ == '__main__':

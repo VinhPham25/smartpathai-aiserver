@@ -11,8 +11,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, model_validator
 from answer_sandbox import SandboxUnavailable, require_sandbox_ready
+from practice_exam_diagrams import Diagram
 
 QuestionType = Literal['mcq', 'tf', 'binary', 'multi_select', 'short_answer', 'long_answer', 'numeric']
 logger = logging.getLogger(__name__)
@@ -77,7 +78,10 @@ class QuestionBlueprint(Schema):
     requires_sandbox: bool = Field(default=True, strict=True,
         description='True if ANY part needs computational verification of numerical or symbolic answers, constraints or generated givens. False only for purely conceptual or textual questions. When uncertain use true.')
     requires_visual: bool = Field(default=False,
-        description='True only if essential information cannot be recovered from the supplied text/images or expressed in text')
+        description='True only for unreadable visual givens or visuals that cannot be represented by the supported diagram schemas or complete text')
+    diagram: Optional[Diagram] = Field(default=None,
+        description='Recovered source plot or node-link diagram when the visual representation is part of the assessed skill; null for text-only or unsupported visuals')
+    error: Optional[str] = Field(default=None, description='Reason this source question cannot be extracted faithfully; null when usable')
     parts: List[PartBlueprint] = Field(min_length=1, max_length=20, description="ALL answerable subquestions of this parent, in printed order. A standalone question has exactly one part.")
 
 
@@ -144,6 +148,7 @@ class ExamQuestion(Schema):
     concept_ids: List[str]
     parts: List[ExamPart] = Field(max_length=20)
     error: Optional[str] = None
+    diagram: Optional[Diagram] = None
 
     @model_validator(mode='after')
     def validate_generation(self):
@@ -201,10 +206,12 @@ class _GeneratedQuestion(Schema):
 
 def _question_schema(slot):
     return create_model('_GeneratedQuestion', __base__=_GeneratedQuestion, __doc__=_GeneratedQuestion.__doc__, **{
-        part.id: (_MultiSelectContent if part.type == 'multi_select'
+        **({'diagram': (type(slot.diagram), Field(description='NEW diagram using the same generated givens as the question and solution; show only givens, never answers'))}
+           if slot.diagram is not None else {}),
+        **{part.id: (_MultiSelectContent if part.type == 'multi_select'
                   else _MCQContent if part.type == 'mcq' else _PartContent,
                   Field(description=f'Content for {part.type} part {part.label or part.id}'))
-        for part in slot.parts
+        for part in slot.parts}
     })
 
 
@@ -326,7 +333,18 @@ def extract_exam_format(exam_text: str, page_images=None) -> ExamBlueprint:
         'reasoning. Classify the actual tasks, not just the subject: conceptual science may be false, '
         'and quantitative history may be true. If uncertain, use true. '
         'Recover visual givens from the supplied page images and describe them in text when possible. '
-        'Flag requires_visual only when essential information cannot be recovered or expressed in text. '
+        'When interpreting a visual is an assessed skill, recover it into diagram: use plot for '
+        'coordinate line/scatter plots, or node_link for labeled networks, trees and flowcharts. '
+        'Preserve axis units, scale, plotted coordinates, edge directions and given labels/weights. '
+        'Only linear plot axes and single figures are supported; do not approximate logarithmic/polar '
+        'plots, multiple required figures or duplicate edges in the same direction with a lossy diagram. '
+        'Node-link diagrams support directed self-loops and opposite-direction edges; preserve them '
+        'for Markov chains. Every edge source and target must exactly match a node id, not its label. '
+        'Node positions are normalized from 0 to 1, with y increasing downward. Plot y increases upward. '
+        'Do not approximate specialized symbols (circuits, molecules, anatomy) as generic node-link diagrams. '
+        'Set requires_visual false for a completely recovered supported diagram. Set it true for '
+        'unreadable essential givens or unsupported visuals that cannot be expressed completely in text; '
+        'leave diagram null in that case. Do not remove an assessed visual skill by replacing its diagram with prose. '
         'Do not invent missing visual data. Copy enough of example_question to convey the complete '
         'shared scenario and all parts, including data, dimensions, assumptions and response options. '
         'Use page images to recover mathematical notation and numbering when extracted text is scrambled. '
@@ -387,7 +405,32 @@ def extract_exam_format(exam_text: str, page_images=None) -> ExamBlueprint:
         logger.info('Extracting source question %s: %s answerable items', question.label, count)
         request = [{'type': 'text', 'text': prompt + '\nEXTRACT ONLY THIS QUESTION:\n' + question.model_dump_json()}]
         request += [{'type': 'image_url', 'image_url': {'url': image}} for image in images]
-        content = _llm().with_structured_output(schema, method='json_schema', strict=True).invoke([HumanMessage(content=request)])
+        for attempt in range(3):
+            try:
+                content = _llm().with_structured_output(schema, method='json_schema', strict=True).invoke([HumanMessage(content=request)])
+                break
+            except ValidationError as exc:
+                errors = exc.errors(include_url=False, include_context=False, include_input=False)
+                if any(error['loc'][:1] != ('diagram',) for error in errors) or attempt == 2:
+                    raise ValueError(f'Could not extract source question {question.label}; please check its text and diagram.') from exc
+                logger.warning('Question %s diagram validation failed (attempt %s): %s', question.label, attempt + 1, errors)
+                if attempt == 0:
+                    correction = (
+                        'The diagram failed validation: ' + json.dumps(errors) + '. '
+                        'Re-read the original image. Every edge source/target must exactly match a node id. '
+                        'Do not invent nodes, remove edges or rename endpoints to force validation. '
+                        'If the source has unsupported duplicate edges in one direction or unreadable givens, '
+                        'return diagram=null and requires_visual=true. Return the complete question again.')
+                else:
+                    # Preserve source parts/marks while isolating a repeatedly invalid visual.
+                    schema = create_model('ExtractedQuestion', __base__=schema,
+                        diagram=(type(None), Field(default=None)),
+                        requires_visual=(Literal[True], Field(default=True)))
+                    correction = (
+                        'The diagram could not be validated after retry. Return diagram=null and '
+                        'requires_visual=true. Preserve this question and ALL its printed parts and marks; '
+                        'do not guess missing visual information. Other exam questions must remain usable.')
+                request.append({'type': 'text', 'text': correction})
         extracted = QuestionBlueprint(**content.model_dump(exclude={f'group_{i}' for i in range(len(question.groups))}),
             parts=[part for i in range(len(question.groups)) for part in getattr(content, f'group_{i}')])
         extracted.label = question.label
@@ -413,7 +456,18 @@ def extract_exam_format(exam_text: str, page_images=None) -> ExamBlueprint:
             offset += group.item_count
         return extracted
 
-    extracted = _parallel(extract,
+    def extract_safely(job):
+        try:
+            return extract(job)
+        except Exception:
+            question = job[1]
+            logger.exception('Source question %s could not be extracted; excluding it', question.label)
+            return QuestionBlueprint(id='unavailable', label=question.label, topic='Unavailable', task='Unavailable',
+                example_question='', error='Could not extract this question. Excluded from scoring.',
+                parts=[PartBlueprint(id='unavailable-part', label='', type='short_answer', points=1,
+                    topic='Unavailable', task='Unavailable')])
+
+    extracted = _parallel(extract_safely,
         ((section, question) for section in layout.sections for question in section.questions))
     sections = [SectionBlueprint(name=section.name, instructions=section.instructions,
         questions=[next(extracted) for _ in section.questions]) for section in layout.sections]
@@ -461,7 +515,7 @@ def _map_questions(blueprint, nodes, relationships):
     context = json.dumps({'nodes': catalog, 'relationships': relationships}, ensure_ascii=False)
     if len(context) > 200_000:
         raise ValueError('Graph is too large for exam topic mapping; use a smaller study graph')
-    questions = [q for section in blueprint.sections for q in section.questions if not q.requires_visual]
+    questions = [q for section in blueprint.sections for q in section.questions if not q.requires_visual and not q.error]
     if not questions:
         return {}
     # Required named fields prevent the model from inventing, dropping or reordering IDs.
@@ -485,10 +539,9 @@ def _map_questions(blueprint, nodes, relationships):
     result = {}
     for question in questions:
         mapped = getattr(mapping, question.id)
-        if not mapped.concept_ids:
-            raise ValueError(f'Graph coverage mismatch for {question.label}: {mapped.missing_material or "no supporting concepts"}')
-        if not set(mapped.concept_ids).issubset(nodes):
-            raise ValueError('Topic mapping referenced nonexistent graph nodes')
+        if not mapped.concept_ids or not set(mapped.concept_ids).issubset(nodes):
+            logger.warning('Question %s has no valid supporting concept mapping; excluding it', question.label)
+            continue
         if mapped.missing_material:
             logger.warning('Question %s coverage note: %s', question.label, mapped.missing_material)
         result[question.id] = mapped.concept_ids
@@ -510,6 +563,9 @@ def _question_context(ids, nodes, relationships):
 
 
 def validate_question(question, blueprint, concept_ids):
+    if blueprint.diagram is not None and (
+            question.diagram is None or question.diagram.kind != blueprint.diagram.kind):
+        raise ValueError('Generated question omitted or changed its diagram type')
     if question.id != blueprint.id or question.label != blueprint.label:
         raise ValueError('Generated question changed its identity or numbering')
     if blueprint.shared_context.strip() and not question.stem.strip():
@@ -612,15 +668,19 @@ def generate_practice_exam(graph: dict, exam_text: str, page_images=None) -> dic
                 len(blueprint.sections), sum(len(s.questions) for s in blueprint.sections),
                 sum(len(q.parts) for s in blueprint.sections for q in s.questions))
     nodes, relationships = graph_material(graph)
-    mappings = _map_questions(blueprint, nodes, relationships)
+    try:
+        mappings = _map_questions(blueprint, nodes, relationships)
+    except Exception:
+        logger.exception('Practice exam topic mapping failed; affected questions will be excluded')
+        mappings = {}
     topics = {q.id: q.topic for s in blueprint.sections for q in s.questions}
 
     def generate(job):
         section, slot = job
-        if slot.requires_visual:
+        if slot.error or slot.requires_visual:
             logger.info('Practice exam question %s skipped: essential diagram', slot.label)
             return ExamQuestion(id=slot.id, label=slot.label, stem='', concept_ids=[], parts=[],
-                error='Could not generate: this question requires a diagram or image whose data are missing from the sample text.')
+                error=slot.error or 'Could not generate: the source diagram is unreadable or its visual type is not supported yet.')
         context = _question_context(mappings[slot.id], nodes, relationships)
         started = time.monotonic()
         logger.info('Generating practice exam question %s (%s items, sandbox=%s)',
@@ -633,7 +693,7 @@ def generate_practice_exam(graph: dict, exam_text: str, page_images=None) -> dic
             'must change meaningful givens, a claim or a scenario; paraphrasing or renaming alone is insufficient. '
             'Standard terminology and shared directions may remain. Do not introduce unsupported factual '
             'assumptions, substances or constants. Supporting concept_ids: ' + json.dumps(concept_ids) + '. '
-            'State every necessary given, describing recovered visual data in text. Explicitly state every '
+            'State every necessary given in text or, when supplied, in the diagram. Explicitly state every '
             'assumption used by the key, even when a familiar task name might imply it. For each item, '
             'choose a substantive change from its source before writing the key; rebuild choice lists '
             'for the changed task rather than copying the source choices. Generate dependent parts '
@@ -681,10 +741,25 @@ def generate_practice_exam(graph: dict, exam_text: str, page_images=None) -> dic
             '\nOTHER QUESTION TOPICS (keep this question distinct):\n' + json.dumps(
                 {key: topic for key, topic in topics.items() if key != slot.id})
         )
+        if slot.diagram is not None:
+            prompt += (
+                '\nDIAGRAM: Generate a NEW diagram matching the source visual skill and type. '
+                'Use the SAME computed givens for diagram coordinates/labels, question text and key. '
+                'For sandbox tasks assert the answer from those coordinates or connections before submission. '
+                'Preserve the assessed structure, axis units and edge semantics. Do not copy the source '
+                'values or disclose answers in the diagram, caption or labels. Use short plain-text labels '
+                '(no LaTeX/HTML), readable spacing and nonoverlapping edges/labels. Include axis bounds '
+                'and all necessary givens. A line series connects points in list order; use scatter for '
+                'unconnected points. Node-link edges support self-loops and opposite-direction arrows; '
+                'preserve transition directions and ensure Markov outgoing probabilities sum to one. '
+                'The diagram is displayed above the question parts; refer to it in the question. '
+                'Do not list plotted coordinates or network edges in the stem or prompts when that '
+                'would bypass the assessed visual-reading skill; the diagram supplies those givens.')
         question = None
         try:
             content = _generate_question(slot, prompt)
             question = ExamQuestion(id=slot.id, label=slot.label, stem=content.stem, concept_ids=concept_ids,
+                diagram=getattr(content, 'diagram', None),
                 parts=[ExamPart(**_solution(getattr(content, source.id), source.type),
                     prompt=getattr(content, source.id).prompt, id=source.id, label=source.label,
                     type=source.type, points=source.points, depends_on=source.depends_on,
@@ -707,7 +782,20 @@ def generate_practice_exam(graph: dict, exam_text: str, page_images=None) -> dic
                     time.monotonic() - started)
         return question
 
-    generated = _parallel(generate,
+    def generate_safely(job):
+        slot = job[1]
+        try:
+            if not slot.error and not slot.requires_visual and not mappings.get(slot.id):
+                raise ValueError('No usable supporting concept mapping')
+            return generate(job)
+        except SandboxUnavailable:
+            raise
+        except Exception:
+            logger.exception('Question %s generation failed; excluding it', slot.label)
+            return ExamQuestion(id=slot.id, label=slot.label, stem='', concept_ids=[], parts=[],
+                error='Could not generate this question. Excluded from scoring.')
+
+    generated = _parallel(generate_safely,
         ((section, slot) for section in blueprint.sections for slot in section.questions),
         pool_for_job=lambda job: _GENERATION_POOL if job[1].requires_sandbox else _TEXT_GENERATION_POOL)
     sections = [ExamSection(name=section.name, instructions=section.instructions,
