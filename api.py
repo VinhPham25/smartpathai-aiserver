@@ -364,8 +364,15 @@ async def process_pdf(
                 )
                 for img in extracted_images
             ]
-            image_results = await asyncio.gather(*image_tasks)
+            image_results = await asyncio.gather(*image_tasks, return_exceptions=True)
             for img, res in zip(extracted_images, image_results):
+                if isinstance(res, asyncio.CancelledError):
+                    raise res
+                if isinstance(res, Exception):
+                    logger.error("Image processing failed on page %s", img['page'],
+                                 exc_info=(type(res), res, res.__traceback__))
+                    failed_images.append({"page": img['page'], "error": f"Could not process image on page {img['page']}."})
+                    continue
                 img_nodes = res.get("nodes", [])
                 img_rels = res.get("relationships", [])
                 if img_nodes or img_rels:
