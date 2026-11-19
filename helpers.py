@@ -285,6 +285,9 @@ def classify_document_subject(text: str) -> str:
         str: The classification of the text. One of 'math', 'science', 'english', 'history', or 'default' if classification is unclear.
     """
 
+    if not text.strip():
+        return "default"
+
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
         logger.warning("OpenAI API key not found, defaulting to 'default' subject")
@@ -314,7 +317,7 @@ def classify_document_subject(text: str) -> str:
             reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
-            max_tokens=10,
+            max_completion_tokens=10,
         )
 
         subject = response.choices[0].message.content.strip().lower()
@@ -704,7 +707,7 @@ async def chat_generate_json_for_image(
             }
         ],
         response_format=GRAPH_RESPONSE_FORMAT,
-        max_tokens=2000,
+        max_completion_tokens=2000,
     )
 
     try:

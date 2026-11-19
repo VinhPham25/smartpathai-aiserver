@@ -163,9 +163,8 @@ class PDFParser:
                     if b.layout
                 )
 
-            page_text = page_text.strip()
-            if page_text:
-                all_text.append(page_text)
+            # Keep empty pages so list indices continue to match PDF page numbers.
+            all_text.append(page_text.strip())
 
         logger.info(
             "Document AI extraction succeeded: %d page(s) extracted from %s",
@@ -324,6 +323,8 @@ class PDFParser:
             with open(self.pdf_path, "rb") as f:
                 pdf_bytes = f.read()
 
+            ocr_error = None
+            ocr_content = None
             with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
                 # Peek at first page to check if handwritten to determine extraction strategy
                 if self._page_is_handwritten(pdf.pages[0]):
@@ -333,8 +334,18 @@ class PDFParser:
                     # TODO: Perhaps switch to a hybrid approach, where the below OCR extraction is only done for singular pages.
                     # Would make it cheaper token and time-wise
                     # If this is implemented, move these ~10 lines of logic into _extract_single_page()
-                    self._cache = self._extract_with_document_ai()
-                    return self._cache
+                    try:
+                        content = self._extract_with_document_ai()
+                    except Exception as error:
+                        ocr_error = error
+                        logger.warning("OCR failed; trying selectable text and images.", exc_info=True)
+                    else:
+                        if any(text.strip() for text in content.get("text", [])):
+                            content["images"] = self.extract_images()
+                            self._cache = content
+                            return self._cache
+                        ocr_content = content
+                        logger.warning("OCR returned no text; trying selectable text and images.")
 
                 # Peek at page count
                 page_count = len(pdf.pages)
@@ -365,11 +376,41 @@ class PDFParser:
             all_tables: List[pd.DataFrame] = []
             for index in sorted(results.keys()):
                 _, text, tables = results[index]
-                if text:
-                    all_text.append(text)
+                all_text.append(text or "")
                 all_tables.extend(tables)
 
             all_images = self.extract_images()
+            # The pixel-variance heuristic can miss handwriting and scanned pages.
+            # Also check text-free pages in mixed documents; ignore truly blank pages.
+            has_text = any(text.strip() for text in all_text)
+            needs_ocr = not has_text
+            if has_text and any(not text.strip() for text in all_text):
+                try:
+                    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+                        needs_ocr = any(
+                            not all_text[index].strip() and (page.get_images() or page.get_drawings())
+                            for index, page in enumerate(doc)
+                        )
+                except Exception:
+                    logger.warning("Could not inspect text-free pages for OCR; keeping selectable text.", exc_info=True)
+            if needs_ocr:
+                logger.info("PDF contains content without selectable text - trying Document AI OCR.")
+                try:
+                    if ocr_error is not None:
+                        raise ocr_error
+                    if ocr_content is None:
+                        ocr_content = self._extract_with_document_ai()
+                    ocr_text = ocr_content["text"]
+                    if has_text:
+                        all_text = [text if text.strip() else (ocr_text[i] if i < len(ocr_text) else "")
+                                    for i, text in enumerate(all_text)]
+                    else:
+                        all_text = ocr_text
+                    all_tables.extend(ocr_content.get("tables", []))
+                except Exception:
+                    if not has_text and not all_images:
+                        raise
+                    logger.warning("OCR failed; continuing with available text and images.", exc_info=True)
             self._cache = {"text": all_text, "tables": all_tables, "images": all_images}
             return self._cache
 

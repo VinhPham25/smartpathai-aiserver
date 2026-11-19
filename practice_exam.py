@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import time
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Literal, Optional
 
@@ -280,7 +281,7 @@ class _QuestionGrade(Schema):
     results: List[_PartGrade]
 
 
-def _llm(*, reasoning=False):
+def _llm(*, reasoning=False, timeout=90, max_retries=1):
     # Lazy import allows deterministic service tests without initializing API clients.
     from langchain_openai import ChatOpenAI
     return ChatOpenAI(
@@ -289,7 +290,7 @@ def _llm(*, reasoning=False):
         reasoning_effort="high" if reasoning else "none",
         api_key=os.getenv('OPENAI_API_KEY'),
         base_url=os.getenv('OPENAI_API_BASE_URL', 'https://api.openai.com/v1/'),
-        timeout=90, max_retries=1,
+        timeout=timeout, max_retries=max_retries,
     )
 
 
@@ -622,17 +623,33 @@ def execute_python(code: str) -> dict:
             'error': result.error, 'unavailable': result.unavailable}
 
 
+def _invoke_question_model(model, messages):
+    """Retry transient failures once, but don't restart a timed-out long request."""
+    try:
+        return model.invoke(messages)
+    except APITimeoutError:
+        raise
+    except (APIConnectionError, APIStatusError) as error:
+        if isinstance(error, APIStatusError) and error.status_code not in (408, 409, 429) and error.status_code < 500:
+            raise
+        logger.warning('Transient question generation error; retrying once: %s', error)
+        time.sleep(1)
+        return model.invoke(messages)
+
+
 def _generate_question(slot, prompt):
     from langchain_core.messages import HumanMessage, ToolMessage
     schema = _question_schema(slot)
     if not slot.requires_sandbox:
-        return _llm(reasoning=True).with_structured_output(
-            schema, method='json_schema', strict=True).invoke(prompt)
-    model = _llm(reasoning=True).bind_tools([execute_python],
+        model = _llm(reasoning=True, timeout=180, max_retries=0).with_structured_output(
+            schema, method='json_schema', strict=True)
+        return _invoke_question_model(model, prompt)
+    # Give a slow reasoning request the former two-attempt time budget without restarting it.
+    model = _llm(reasoning=True, timeout=180, max_retries=0).bind_tools([execute_python],
         tool_choice='execute_python', parallel_tool_calls=False, strict=True)
     messages = [HumanMessage(content=prompt + '\nOUTPUT SCHEMA:\n' + json.dumps(schema.model_json_schema()))]
     for _ in range(MAX_TOOL_CALLS):
-        response = model.invoke(messages)
+        response = _invoke_question_model(model, messages)
         if len(response.tool_calls) != 1 or response.tool_calls[0]['name'] != 'execute_python':
             raise ValueError('Expected one execute_python call')
         call = response.tool_calls[0]
@@ -790,10 +807,11 @@ def generate_practice_exam(graph: dict, exam_text: str, page_images=None) -> dic
             return generate(job)
         except SandboxUnavailable:
             raise
-        except Exception:
+        except Exception as error:
             logger.exception('Question %s generation failed; excluding it', slot.label)
+            reason = 'Question generation timed out' if isinstance(error, APITimeoutError) else 'Could not generate this question'
             return ExamQuestion(id=slot.id, label=slot.label, stem='', concept_ids=[], parts=[],
-                error='Could not generate this question. Excluded from scoring.')
+                error=f'{reason}. Excluded from scoring.')
 
     generated = _parallel(generate_safely,
         ((section, slot) for section in blueprint.sections for slot in section.questions),

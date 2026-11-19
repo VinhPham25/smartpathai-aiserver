@@ -2,6 +2,8 @@
 import asyncio
 import json
 import unittest
+import httpx
+from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event, Lock
 from unittest.mock import Mock, patch
@@ -90,6 +92,58 @@ class FakeModel:
 
 
 class PracticeExamTests(unittest.TestCase):
+    def test_question_requests_retry_transient_errors_but_not_timeouts_or_bad_requests(self):
+        request = httpx.Request('POST', 'https://example.test/responses')
+        cases = [
+            (APIConnectionError(request=request), True),
+            (RateLimitError('rate limited', response=httpx.Response(429, request=request), body=None), True),
+            (APIStatusError('unavailable', response=httpx.Response(503, request=request), body=None), True),
+            (APITimeoutError(request=request), False),
+            (APIStatusError('bad request', response=httpx.Response(400, request=request), body=None), False),
+        ]
+        for error, retry in cases:
+            with self.subTest(error=type(error).__name__), patch.object(pe.time, 'sleep'):
+                model = Mock()
+                model.invoke.side_effect = [error, 'success']
+                if retry:
+                    self.assertEqual(pe._invoke_question_model(model, 'prompt'), 'success')
+                else:
+                    with self.assertRaises(type(error)):
+                        pe._invoke_question_model(model, 'prompt')
+                self.assertEqual(model.invoke.call_count, 2 if retry else 1)
+
+    def test_question_generation_gets_one_longer_request_for_both_paths(self):
+        for sandbox in (False, True):
+            with self.subTest(sandbox=sandbox):
+                slot = blueprint().sections[0].questions[0]
+                slot.requires_sandbox = sandbox
+                slot.parts[0].id = 'q1-p1'
+                slot.parts[1].id = 'q1-p2'
+                slot.parts[1].depends_on = ['q1-p1']
+                content = generated_question(pe._question_schema(slot))
+                with patch.object(pe, '_llm', return_value=FakeModel()) as model, \
+                     patch.object(pe, 'execute_python', return_value={'ok': True, 'value': content.model_dump()}):
+                    pe._generate_question(slot, 'Generate')
+                model.assert_called_once_with(reasoning=True, timeout=180, max_retries=0)
+
+    def test_other_exam_stages_keep_the_existing_request_budget(self):
+        with patch('langchain_openai.ChatOpenAI') as model:
+            pe._llm()
+        self.assertEqual(model.call_args.kwargs['timeout'], 90)
+        self.assertEqual(model.call_args.kwargs['max_retries'], 1)
+
+    def test_timeout_is_reported_explicitly_and_excluded_from_scoring(self):
+        timeout = APITimeoutError(request=httpx.Request('POST', 'https://example.test/responses'))
+        with patch.object(pe, 'require_sandbox_ready'), \
+             patch.object(pe, 'extract_exam_format', return_value=blueprint()), \
+             patch.object(pe, '_llm', side_effect=lambda *args, **kwargs: FakeModel()), \
+             patch.object(pe, '_generate_question', side_effect=timeout):
+            result = pe.generate_practice_exam(graph(), 'Sample exam')
+        exam = pe.PracticeExam.model_validate(result['exam'])
+        self.assertIn('timed out', exam.sections[0].questions[0].error)
+        self.assertEqual(exam.sections[0].questions[0].parts, [])
+        self.assertEqual(exam.total_points, 0)
+
     def test_unavailable_sandbox_fails_before_model_calls(self):
         with patch.object(pe, 'require_sandbox_ready', side_effect=pe.SandboxUnavailable('not ready')), \
              patch.object(pe, '_llm') as model:
