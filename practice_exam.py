@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, model_validator
+import llm_config
 from answer_sandbox import SandboxUnavailable, require_sandbox_ready
 from practice_exam_diagrams import Diagram
 
@@ -285,12 +286,13 @@ def _llm(*, reasoning=False, timeout=90, max_retries=1):
     # Lazy import allows deterministic service tests without initializing API clients.
     from langchain_openai import ChatOpenAI
     return ChatOpenAI(
-        model=os.getenv('PRACTICE_EXAM_MODEL', 'gpt-6-luna'),
-        use_responses_api=reasoning,
-        reasoning_effort="high" if reasoning else "none",
-        api_key=os.getenv('OPENAI_API_KEY'),
-        base_url=os.getenv('OPENAI_API_BASE_URL', 'https://api.openai.com/v1/'),
+        model=llm_config.exam_model(),
+        api_key=llm_config.api_key(),
+        base_url=llm_config.base_url(),
         timeout=timeout, max_retries=max_retries,
+        # OpenAI-only options (Responses API, reasoning effort); omitted for other providers.
+        **llm_config.chat_model_kwargs(
+            reasoning_effort="high" if reasoning else "none", use_responses_api=reasoning),
     )
 
 
@@ -408,7 +410,7 @@ def extract_exam_format(exam_text: str, page_images=None) -> ExamBlueprint:
         request += [{'type': 'image_url', 'image_url': {'url': image}} for image in images]
         for attempt in range(3):
             try:
-                content = _llm().with_structured_output(schema, method='json_schema', strict=True).invoke([HumanMessage(content=request)])
+                content = _llm().with_structured_output(schema, **llm_config.structured_output_kwargs()).invoke([HumanMessage(content=request)])
                 break
             except ValidationError as exc:
                 errors = exc.errors(include_url=False, include_context=False, include_input=False)
@@ -642,11 +644,14 @@ def _generate_question(slot, prompt):
     schema = _question_schema(slot)
     if not slot.requires_sandbox:
         model = _llm(reasoning=True, timeout=180, max_retries=0).with_structured_output(
-            schema, method='json_schema', strict=True)
+            schema, **llm_config.structured_output_kwargs())
         return _invoke_question_model(model, prompt)
     # Give a slow reasoning request the former two-attempt time budget without restarting it.
     model = _llm(reasoning=True, timeout=180, max_retries=0).bind_tools([execute_python],
-        tool_choice='execute_python', parallel_tool_calls=False, strict=True)
+        # Only one tool is bound, so "required" forces it just like naming it. The named form
+        # and strict schemas are OpenAI-specific and not accepted by every provider.
+        tool_choice='execute_python' if llm_config.is_openai() else 'required',
+        parallel_tool_calls=False, strict=True if llm_config.is_openai() else None)
     messages = [HumanMessage(content=prompt + '\nOUTPUT SCHEMA:\n' + json.dumps(schema.model_json_schema()))]
     for _ in range(MAX_TOOL_CALLS):
         response = _invoke_question_model(model, messages)
@@ -869,7 +874,7 @@ async def grade_practice_exam(request: GradePracticeExamRequest) -> dict:
                 written.append(p)
         if written:
             async with semaphore:
-                response = await _llm().with_structured_output(_QuestionGrade, method='json_schema', strict=True).ainvoke(
+                response = await _llm().with_structured_output(_QuestionGrade, **llm_config.structured_output_kwargs()).ainvoke(
                     'Grade only these written/numeric part IDs: ' + json.dumps([p.id for p in written]) +
                     '. Use the saved rubrics and points, allow partial credit, equivalent valid methods, '
                     'equivalent units and reasonable numeric rounding. Accept LaTeX and informal math '

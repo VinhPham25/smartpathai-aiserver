@@ -11,6 +11,7 @@ from uuid import uuid4
 import neo4j
 import numpy as np
 import openai
+import llm_config
 from dotenv import load_dotenv
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
@@ -33,8 +34,10 @@ logger = logging.getLogger(__name__)
 logger.propagate = True
 
 # Initialize OpenAI client
-openai.api_key = os.getenv("OPENAI_API_KEY")
-openai.base_url = os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1/").rstrip('/') + '/'
+# Chat/grading client. Provider, key and model come from llm_config (LLM_* env vars, with the
+# original OPENAI_* names as fallbacks). Embeddings use a separate client; see generate_embedding.
+openai.api_key = llm_config.api_key()
+openai.base_url = llm_config.base_url()
 async_client = AsyncOpenAI(api_key=openai.api_key, base_url=openai.base_url)
 
 GRAPH_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "StudyGraph", "schema": {
@@ -288,7 +291,7 @@ def classify_document_subject(text: str) -> str:
     if not text.strip():
         return "default"
 
-    api_key = os.getenv("OPENAI_API_KEY")
+    api_key = llm_config.api_key()
     if not api_key:
         logger.warning("OpenAI API key not found, defaulting to 'default' subject")
         return "default"
@@ -312,13 +315,13 @@ def classify_document_subject(text: str) -> str:
     """
 
     try:
-        response = openai.chat.completions.create(
-            model="gpt-6-luna",
+        response = openai.chat.completions.create(**llm_config.chat_params(
+            model=llm_config.model(),
             reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_completion_tokens=10,
-        )
+        ))
 
         subject = response.choices[0].message.content.strip().lower()
         # Validate the response
@@ -395,15 +398,15 @@ def extract_center_name_from_chunk(first_chunk: str) -> Optional[str]:
 
     if not first_chunk or not first_chunk.strip():
         return None
-    api_key = os.getenv("OPENAI_API_KEY")
+    api_key = llm_config.api_key()
     if not api_key:
         logger.warning("OpenAI API key not found, cannot extract center name")
         return None
     openai.api_key = api_key
     sample = (first_chunk[:3000] + "...") if len(first_chunk) > 3000 else first_chunk
     try:
-        response = openai.chat.completions.create(
-            model="gpt-6-luna",
+        response = openai.chat.completions.create(**llm_config.chat_params(
+            model=llm_config.model(),
             reasoning_effort="none",
             messages=[
                 {
@@ -416,7 +419,7 @@ def extract_center_name_from_chunk(first_chunk: str) -> Optional[str]:
                     ),
                 }
             ],
-        )
+        ))
         name = (response.choices[0].message.content or "").strip().strip("\"'")
         return name if name else None
     except Exception as e:
@@ -583,12 +586,12 @@ async def chat_generate_json(
         """
 
     # 4. Send the prompt to GPT and parse the JSON response
-    response = await async_client.chat.completions.create(
-        model="gpt-6-luna",
+    response = await async_client.chat.completions.create(**llm_config.chat_params(
+        model=llm_config.model(),
         reasoning_effort="none",
         messages=[{"role": "user", "content": full_prompt}],
         response_format=GRAPH_RESPONSE_FORMAT,
-    )
+    ))
     try:
         json_output = response.choices[0].message.content.strip()
         data = json.loads(json_output)
@@ -691,8 +694,8 @@ async def chat_generate_json_for_image(
     media_type = f"image/{ext}"
 
     # 5. Send the multimodal request.
-    response = await async_client.chat.completions.create(
-        model="gpt-6-luna",
+    response = await async_client.chat.completions.create(**llm_config.chat_params(
+        model=llm_config.model(),
         reasoning_effort="none",
         messages=[
             {
@@ -708,7 +711,7 @@ async def chat_generate_json_for_image(
         ],
         response_format=GRAPH_RESPONSE_FORMAT,
         max_completion_tokens=2000,
-    )
+    ))
 
     try:
         json_output = response.choices[0].message.content.strip()
@@ -751,7 +754,7 @@ def chat_generate_cypher(
         str: The generated Cypher query to create nodes and relationships in Neo4j based on the input text and subject-specific prompt.
     """
 
-    api_key = os.getenv("OPENAI_API_KEY")
+    api_key = llm_config.api_key()
     if not api_key:
         raise ValueError("OpenAI API key not found in environment variables")
 
@@ -815,11 +818,11 @@ def chat_generate_cypher(
     )
 
     try:
-        response = openai.chat.completions.create(
-            model="gpt-6-luna",
+        response = openai.chat.completions.create(**llm_config.chat_params(
+            model=llm_config.model(),
             reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
-        )
+        ))
 
         cypher_query = response.choices[0].message.content.strip()
         update_schema(cypher_query, global_schema)
@@ -855,7 +858,7 @@ def chat_generate_cypher_for_image(
         graph_id:     Target graph ID; tagged on every generated node.
         subject:      Subject type ('math', 'science', etc.) or 'default'.
     """
-    api_key = os.getenv('OPENAI_API_KEY')
+    api_key = llm_config.api_key()
     if not api_key:
         raise ValueError("OpenAI API key not found in environment variables")
     openai.api_key = api_key
@@ -894,12 +897,12 @@ def chat_generate_cypher_for_image(
     ]
 
     try:
-        response = openai.chat.completions.create(
-            model="gpt-6-luna",
+        response = openai.chat.completions.create(**llm_config.chat_params(
+            model=llm_config.model(),
             reasoning_effort="none",
             messages=messages,
             max_tokens=2000,
-        )
+        ))
         cypher_query = response.choices[0].message.content.strip()
         update_schema(cypher_query, global_schema)
         return cypher_query
@@ -1050,7 +1053,7 @@ def chat_generate_conversation_response(
         str: The generated chatbot response.
     """
 
-    api_key = os.getenv("OPENAI_API_KEY")
+    api_key = llm_config.api_key()
     if not api_key:
         raise ValueError("OpenAI API key not found in environment variables")
 
@@ -1106,11 +1109,11 @@ def chat_generate_conversation_response(
     """
 
     try:
-        response = openai.chat.completions.create(
-            model="gpt-6-luna",
+        response = openai.chat.completions.create(**llm_config.chat_params(
+            model=llm_config.model(),
             reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
-        )
+        ))
 
         chatbot_response = response.choices[0].message.content.strip()
         return chatbot_response
@@ -1186,7 +1189,7 @@ def quiz_clarify_response(question: str, student_question: str, correct_answer: 
         str: A short clarification, or a fixed refusal if the reply would reveal the answer.
     """
 
-    api_key = os.getenv("OPENAI_API_KEY")
+    api_key = llm_config.api_key()
     if not api_key:
         raise ValueError("OpenAI API key not found in environment variables")
     openai.api_key = api_key
@@ -1208,8 +1211,8 @@ Examples (question: "What is the first stage of cellular respiration?"):
 - Student: "What is fermentation?" Good: "Fermentation is a way some cells break down sugar without oxygen." Bad: "Fermentation isn't part of the main pathway the question is about." """
 
     try:
-        response = openai.chat.completions.create(
-            model="gpt-4o-mini",
+        response = openai.chat.completions.create(**llm_config.chat_params(
+            model=llm_config.fast_model(),
             temperature=0.2,
             messages=[
                 {"role": "system", "content": system},
@@ -1218,7 +1221,7 @@ Examples (question: "What is the first stage of cellular respiration?"):
                     "content": f"Student's clarification request: {student_question}",
                 },
             ],
-        )
+        ))
         reply = response.choices[0].message.content.strip()
     except Exception as e:
         logger.error(f"Error generating quiz clarification: {str(e)}")
@@ -1404,12 +1407,12 @@ async def verify_user_answer(
     """
 
     try:
-        completion = await async_client.chat.completions.create(
-            model="gpt-6-luna",
+        completion = await async_client.chat.completions.create(**llm_config.chat_params(
+            model=llm_config.model(),
             reasoning_effort="none",
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
-        )
+        ))
 
         response_content = completion.choices[0].message.content
         if not response_content:
@@ -2243,10 +2246,10 @@ def generate_langchain_questions(
         with driver.session() as session:
             llm = ChatOpenAI(
                 temperature=0.7,
-                model="gpt-6-luna",
-                reasoning_effort="none",
-                api_key=os.getenv("OPENAI_API_KEY"),
-                base_url=os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1/"),
+                model=llm_config.model(),
+                api_key=llm_config.api_key(),
+                base_url=llm_config.base_url(),
+                **llm_config.chat_model_kwargs(reasoning_effort="none"),
             )
             used_topics = set()
             questions = []
@@ -2737,9 +2740,25 @@ def search_graph_nodes(graph_id: str, query: str) -> List[str]:
         driver.close()
 
 
+_embedding_clients: dict = {}
+
+
+def _embedding_client():
+    """Embeddings client, cached per (key, url). Separate from the chat client on purpose:
+    stored node vectors are only comparable with vectors from the same embedding model."""
+    key = (llm_config.embedding_api_key(), llm_config.embedding_base_url())
+    if key not in _embedding_clients:
+        _embedding_clients[key] = openai.OpenAI(api_key=key[0], base_url=key[1])
+    return _embedding_clients[key]
+
+
 def generate_embedding(text: str) -> List[float]:
     """
-    Generate embedding vector for given text using OpenAI's embedding model.
+    Generate embedding vector for given text.
+
+    Uses EMBEDDING_MODEL (default OpenAI text-embedding-3-small) via EMBEDDING_API_KEY /
+    EMBEDDING_BASE_URL, falling back to OPENAI_API_KEY / OPENAI_API_BASE_URL. Changing the
+    embedding model requires re-running /generate-embeddings for every graph.
 
     Args:
         text: Text to embed
@@ -2748,13 +2767,13 @@ def generate_embedding(text: str) -> List[float]:
         List of floats representing the embedding vector
     """
 
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        raise ValueError("OpenAI API key not found in environment variables")
+    if not llm_config.embedding_api_key():
+        raise ValueError("Embedding API key not found in environment variables")
 
     try:
-        # Use OpenAI's text-embedding-3-small model (cheaper and fast)
-        response = openai.embeddings.create(input=text, model="text-embedding-3-small")
+        response = _embedding_client().embeddings.create(
+            input=text, model=llm_config.embedding_model()
+        )
 
         embedding = response.data[0].embedding
         logger.info(

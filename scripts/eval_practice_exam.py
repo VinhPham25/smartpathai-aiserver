@@ -277,9 +277,9 @@ def embed(texts: List[str]) -> List[List[float]]:
     from openai import OpenAI
     # Failed questions have no text; embed a placeholder (their pairs are skipped anyway).
     texts = [t if t.strip() else "(no question generated)" for t in texts]
-    with OpenAI(api_key=os.getenv("OPENAI_API_KEY"),
-                base_url=os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1/")) as client:
-        response = client.embeddings.create(input=texts, model="text-embedding-3-small")
+    import llm_config
+    with OpenAI(api_key=llm_config.embedding_api_key(), base_url=llm_config.embedding_base_url()) as client:
+        response = client.embeddings.create(input=texts, model=llm_config.embedding_model())
     return [d.embedding for d in response.data]
 
 

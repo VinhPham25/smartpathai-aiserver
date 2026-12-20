@@ -91,7 +91,7 @@ and `PRACTICE_EXAM_SERVICE_TOKEN`. Set the same service token in Express.
 Generation requires a healthy OS sandbox as described in `ANSWER_SANDBOX.md`
 (Landlock and libseccomp on Linux, `sandbox-exec` on macOS). Readiness is checked before model
 calls and reported at `/health`; unavailable execution returns 503. There is no unisolated fallback.
-`PRACTICE_EXAM_MODEL` optionally overrides the model. `OPENAI_API_BASE_URL` routes calls
+`PRACTICE_EXAM_MODEL` optionally overrides the model (default: `LLM_MODEL`). Set `LLM_BASE_URL`/`LLM_API_KEY`/`LLM_MODEL` to use a non-OpenAI provider; OpenAI-only options (Responses API, reasoning effort) are then omitted automatically. `OPENAI_API_BASE_URL` routes calls
 through an OpenAI-compatible test bridge when configured.
 
 Point both servers at disposable databases when testing. For a local Docker Neo4j

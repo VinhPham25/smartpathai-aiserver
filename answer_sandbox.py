@@ -43,6 +43,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import List, Literal, Optional
 
+import llm_config
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
@@ -667,12 +668,12 @@ QUESTION:
 def _llm():
     from langchain_openai import ChatOpenAI  # lazy: unit tests never touch the API
     return ChatOpenAI(
-        model=os.getenv("PRACTICE_EXAM_MODEL", "gpt-6-luna"),
-        reasoning_effort="none",
-        api_key=os.getenv("OPENAI_API_KEY"),
-        base_url=os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1/"),
+        model=llm_config.exam_model(),
+        api_key=llm_config.api_key(),
+        base_url=llm_config.base_url(),
         timeout=90,
         max_retries=1,
+        **llm_config.chat_model_kwargs(reasoning_effort="none"),
     )
 
 
