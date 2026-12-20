@@ -16,3 +16,5 @@ services:
         sync: false 
       - key: PRACTICE_EXAM_SERVICE_TOKEN
         sync: false
+      - key: AI_SERVICE_TOKEN
+        sync: false

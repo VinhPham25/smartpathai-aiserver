@@ -9,7 +9,7 @@ import uuid
 from typing import Dict, List, Optional
 
 import certifi
-from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from helpers import (
@@ -29,7 +29,7 @@ from helpers import (
     store_graph_metadata,
     verify_user_answer,
 )
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from Neo4jHandler import Neo4jHandler
 from pdfparser import PDFParser
 from practice_exam import (generate_practice_exam, grade_practice_exam as grade_exam_service,
@@ -49,7 +49,34 @@ logger = logging.getLogger(__name__)
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 # Initialize FastAPI app
-app = FastAPI()
+def require_service_token(request: Request, x_service_token: Optional[str] = Header(None)) -> None:
+    """Gate every endpoint behind a shared secret known only to the Express server.
+
+    Opt-in so existing deployments keep working: when AI_SERVICE_TOKEN is unset the
+    check is skipped (and a warning is logged at startup). /health stays open for
+    platform health checks.
+    """
+    expected = os.getenv("AI_SERVICE_TOKEN")
+    if not expected or request.url.path == "/health":
+        return
+    if not x_service_token or not hmac.compare_digest(x_service_token, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+_service_token_enabled = bool(os.getenv("AI_SERVICE_TOKEN"))
+if not _service_token_enabled:
+    logger.warning(
+        "AI_SERVICE_TOKEN is not set: all AI server endpoints are publicly callable. "
+        "Set it here and on the Express server to restrict access."
+    )
+
+# Interactive docs expose the full API surface, so they are disabled once the token is on.
+app = FastAPI(
+    dependencies=[Depends(require_service_token)],
+    docs_url=None if _service_token_enabled else "/docs",
+    redoc_url=None if _service_token_enabled else "/redoc",
+    openapi_url=None if _service_token_enabled else "/openapi.json",
+)
 
 
 @app.get('/health')
@@ -110,12 +137,6 @@ def _increment_cancel_generation() -> int:
     with _cancel_lock:
         _cancel_generation += 1
         return _cancel_generation
-
-
-@app.get("/debug-key")
-def debug_key():
-    key = os.environ.get("OPENAI_API_KEY", "NOT FOUND")
-    return {"key_prefix": key[:10] if key else "NOT FOUND"}
 
 
 @app.post("/process-pdf")
