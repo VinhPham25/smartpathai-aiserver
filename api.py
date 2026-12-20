@@ -139,6 +139,11 @@ def _increment_cancel_generation() -> int:
         return _cancel_generation
 
 
+def _internal_error(public_message: str) -> JSONResponse:
+    """500 response with a fixed message. Details are logged by the caller, never returned."""
+    return JSONResponse(status_code=500, content={"status": "error", "detail": public_message})
+
+
 @app.post("/process-pdf")
 async def process_pdf(
     file: UploadFile,
@@ -504,7 +509,7 @@ async def process_pdf(
 
     except Exception as e:
         error_msg = f"Error processing PDF: {e}"
-        logger.error(error_msg)
+        logger.error(error_msg, exc_info=True)
         # Try to clean up the file if it exists
         try:
             if file_path and os.path.exists(file_path):
@@ -512,10 +517,8 @@ async def process_pdf(
         except Exception as cleanup_error:
             logger.error(f"Error during cleanup: {str(cleanup_error)}")
 
-        return JSONResponse(
-            status_code=500,
-            content={"status": "error", "detail": error_msg, "type": type(e).__name__},
-        )
+        # The exception text can contain internal hosts or provider details; keep it in the logs.
+        return _internal_error("Failed to process the PDF.")
 
 
 @app.post("/cancel-processing")
@@ -610,11 +613,8 @@ async def generate_conversation_response(
             {"status": "success", "message": response, "graph_id": graph_id}
         )
     except Exception as e:
-        logger.error(f"Error generating conversation response: {str(e)}")
-        return JSONResponse(
-            status_code=500,
-            content={"status": "error", "detail": str(e), "type": type(e).__name__},
-        )
+        logger.error(f"Error generating conversation response: {str(e)}", exc_info=True)
+        return _internal_error("Failed to generate a response.")
 
 
 @app.post("/chat")
@@ -669,11 +669,8 @@ async def chat(
             {"status": "success", "message": response, "graph_id": graph_id}
         )
     except Exception as e:
-        logger.error(f"Error generating chat response: {str(e)}")
-        return JSONResponse(
-            status_code=500,
-            content={"status": "error", "detail": str(e), "type": type(e).__name__},
-        )
+        logger.error(f"Error generating chat response: {str(e)}", exc_info=True)
+        return _internal_error("Failed to generate a response.")
 
 
 @app.get("/view-graph")
