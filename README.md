@@ -77,6 +77,8 @@ See [`.env.example`](.env.example).
 | `OPENAI_API_KEY` | Yes | Graph gen, vision, chat, quizzes, embeddings |
 | `QUIZ_CLARIFY_SERVICE_TOKEN` | Yes for quiz clarifications | Shared secret required from the Node proxy |
 | `OPENAI_API_BASE_URL` | No | Override OpenAI base URL |
+| `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | No | Use a non-OpenAI provider (OpenRouter, Mistral, …) for chat/grading. Fall back to the `OPENAI_*` values. See [`.env.example`](.env.example) |
+| `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL`, `EMBEDDING_MODEL` | No | Embeddings provider. Defaults to OpenAI `text-embedding-3-small`; changing it requires re-running `/generate-embeddings` |
 | `NEO4J_URI` | Yes | Aura: `neo4j+ssc://….databases.neo4j.io` if `neo4j+s://` fails SSL |
 | `NEO4J_USERNAME` | Yes | Often the Aura instance id, not `neo4j` |
 | `NEO4J_PASSWORD` | Yes | |
@@ -156,7 +158,6 @@ Cancellation: `POST /cancel-processing` increments a generation counter. The pro
 | `GET` | `/list-graphs` | Distinct `graphId`s |
 | `DELETE` | `/delete-graph` | `DETACH DELETE` that graph |
 | `POST` | `/verify-answer` | LLM verify + Neo4j confidence (the **website** grades in Node instead) |
-| `GET` | `/debug-key` | First 10 chars of `OPENAI_API_KEY` (do not expose publicly) |
 
 ### Example: process a PDF
 
