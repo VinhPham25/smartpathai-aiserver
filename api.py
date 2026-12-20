@@ -717,8 +717,8 @@ async def view_graph(
             }
         )
     except Exception as e:
-        logger.error(f"Error viewing graph: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error viewing graph: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to load the graph.")
 
 
 @app.get("/graph-subject")
@@ -753,8 +753,8 @@ async def get_graph_subject_endpoint(
             {"status": "success", "graph_id": graph_id, "subject": subject}
         )
     except Exception as e:
-        logger.error(f"Error getting graph subject: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error getting graph subject: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to get the graph subject.")
 
 
 @app.get("/search-graph")
@@ -799,8 +799,8 @@ async def search_graph(
             }
         )
     except Exception as e:
-        logger.error(f"Error searching graph: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error searching graph: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Graph search failed.")
 
 
 @app.get("/semantic-search-graph")
@@ -859,7 +859,7 @@ async def semantic_search_graph(
     except Exception as e:
         logger.error(f"Error in semantic search: {e}")
         logger.exception("Full traceback:")
-        raise HTTPException(status_code=500, detail=f"Semantic search failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Semantic search failed.")
 
 
 @app.post("/generate-embeddings")
@@ -895,8 +895,8 @@ async def generate_embeddings_endpoint(
             }
         )
     except Exception as e:
-        logger.error(f"Error generating embeddings: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error generating embeddings: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to generate embeddings.")
 
 
 @app.get("/generate-questions")
@@ -930,8 +930,8 @@ async def gen_questions(
             {"status": "success", "questions": questions, "graph_id": graph_id}
         )
     except Exception as e:
-        logger.error(f"Error generating questions: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error generating questions: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to generate questions.")
 
 
 @app.post("/questions/{graph_id}")
@@ -1111,7 +1111,7 @@ def get_questions(
         logger.error(f"Error generating questions for graph {graph_id}: {str(e)}")
         logger.exception("Full traceback:")
         raise HTTPException(
-            status_code=500, detail=f"Failed to generate questions: {str(e)}"
+            status_code=500, detail="Failed to generate questions."
         )
     finally:
         # Only close if we still have a driver (not closed earlier)
@@ -1178,8 +1178,8 @@ async def list_graphs() -> JSONResponse:
         )
 
     except Exception as e:
-        logger.error(f"Error listing graphs: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error listing graphs: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to list graphs.")
 
 
 @app.delete("/delete-graph")
@@ -1236,8 +1236,8 @@ async def delete_graph(
         )
 
     except Exception as e:
-        logger.error(f"Error deleting graph: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error deleting graph: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to delete the graph.")
 
 
 class VerifyAnswerRequest(BaseModel):
@@ -1290,8 +1290,8 @@ async def verify_answer(request: VerifyAnswerRequest) -> JSONResponse:
             "followUpQuestion": follow_up_question
         })
     except Exception as e:
-        logger.error(f"Error verifying answer: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error verifying answer: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to verify the answer.")
 
 
 def require_exam_service(x_practice_exam_token: Optional[str] = Header(None)):
@@ -1393,8 +1393,8 @@ async def clarify_quiz_question(
         )
         return JSONResponse({"status": "success", "message": message})
     except Exception as e:
-        logger.error(f"Error clarifying quiz question: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error clarifying quiz question: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to answer the quiz question.")
 
 
 @app.get("/")
