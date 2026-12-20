@@ -29,7 +29,7 @@ from helpers import (
     store_graph_metadata,
     verify_user_answer,
 )
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from Neo4jHandler import Neo4jHandler
 from pdfparser import PDFParser
 from practice_exam import (generate_practice_exam, grade_practice_exam as grade_exam_service,
